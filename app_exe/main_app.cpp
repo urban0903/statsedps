@@ -788,9 +788,9 @@ static void DrawSliderRow(HDC hdc, int x, int y, int rowH, int sIdx) {
     bool locked = (st.locked != 0) || (st.hasValue == 0);
     bool editable = (!locked && st.editable != 0);
 
-    int tx1 = x + 166, tw = 162, tx2 = tx1 + tw;
+    int tx1 = x + 166, tw = 156, tx2 = tx1 + tw;
     int capL1 = tx2 + 6, capL2 = capL1 + 13;
-    int valX1 = capL2 + 1, valX2 = valX1 + 32;
+    int valX1 = capL2 + 1, valX2 = valX1 + 38;
     int capR1 = valX2 + 1, capR2 = capR1 + 13;
     int yMid = y + rowH / 2;
     int ty1 = yMid - 5, ty2 = yMid + 5;
@@ -801,19 +801,23 @@ static void DrawSliderRow(HDC hdc, int x, int y, int rowH, int sIdx) {
 
     float valF = (st.hasValue && std::isfinite(st.value)) ? st.value : 0.0f;
     float ticks = std::max(-10.0f, std::min(10.0f, valF * 10.0f));
-    int rounded = (ticks >= 0.0f) ? (int)std::floor(ticks + 0.5f) : (int)std::ceil(ticks - 0.5f);
-    float snapped = (std::fabs(ticks - rounded) < 0.12f) ? (float)rounded : ticks;
+    int halfRounded = (int)std::lround(ticks * 2.0f);
+    float snapped = (std::fabs(ticks - halfRounded * 0.5f) < 0.06f) ? (halfRounded * 0.5f) : ticks;
     int px = tMid + (int)std::lround((snapped / 10.0f) * (tw / 2.0f - 2.0f));
     px = std::max(tx1 + 3, std::min(tx2 - 4, px));
 
     char valStr[16] = "0";
     if (st.hasValue) {
-        if (snapped > 0.05f) {
-            if (snapped == (float)rounded) std::snprintf(valStr, sizeof(valStr), "+%d", rounded);
-            else std::snprintf(valStr, sizeof(valStr), "+%.1f", snapped);
-        } else if (snapped < -0.05f) {
-            if (snapped == (float)rounded) std::snprintf(valStr, sizeof(valStr), "%d", rounded);
-            else std::snprintf(valStr, sizeof(valStr), "%.1f", snapped);
+        if (snapped > 0.02f) {
+            if (std::fabs(snapped - std::round(snapped)) < 0.02f)
+                std::snprintf(valStr, sizeof(valStr), "+%d", (int)std::lround(snapped));
+            else
+                std::snprintf(valStr, sizeof(valStr), "+%.1f", snapped);
+        } else if (snapped < -0.02f) {
+            if (std::fabs(snapped - std::round(snapped)) < 0.02f)
+                std::snprintf(valStr, sizeof(valStr), "%d", (int)std::lround(snapped));
+            else
+                std::snprintf(valStr, sizeof(valStr), "%.1f", snapped);
         }
     }
 
@@ -839,10 +843,10 @@ static void DrawSliderRow(HDC hdc, int x, int y, int rowH, int sIdx) {
     if (xMax > xMin) FillRectCol(hdc, xMin, ty1 + 1, xMax, ty2 - 1, Col::TRACK_AVAIL);
 
     COLORREF valCol = Col::TEXT;
-    if (snapped > 0.05f) {
+    if (snapped > 0.02f) {
         FillRectCol(hdc, tMid + 1, ty1 + 1, px, ty2 - 1, Col::SLIDER_POS);
         valCol = Col::SLIDER_POS;
-    } else if (snapped < -0.05f) {
+    } else if (snapped < -0.02f) {
         FillRectCol(hdc, px, ty1 + 1, tMid, ty2 - 1, Col::SLIDER_NEG);
         valCol = Col::SLIDER_NEG;
     }
@@ -1382,14 +1386,15 @@ static void RenderAll(HDC hdc, int W, int H) {
 // ============================================================================
 // Actions & Input Handling
 // ============================================================================
-static void SendSliderTicks(int sIdx, int ticksInt) {
+// halfTicks in [-20..+20], шаг = 0.5 тика (0.05f в нормализованном [-1.0..+1.0])
+static void SendSliderHalfTicks(int sIdx, int halfTicks) {
     if (sIdx < 0 || sIdx >= NUM_SLIDERS) return;
     ShmSlider& st = g_app.shmCopy.sliders[sIdx];
     if (st.locked) return;
-    int minT = (int)std::ceil(st.minBound * 10.0f - 1e-4f);
-    int maxT = (int)std::floor(st.maxBound * 10.0f + 1e-4f);
-    ticksInt = std::max(-10, std::min(10, std::max(minT, std::min(maxT, ticksInt))));
-    float nv = ticksInt / 10.0f;
+    int minH = (int)std::ceil(st.minBound * 20.0f - 1e-4f);
+    int maxH = (int)std::floor(st.maxBound * 20.0f + 1e-4f);
+    halfTicks = std::max(-20, std::min(20, std::max(minH, std::min(maxH, halfTicks))));
+    float nv = halfTicks * 0.05f;
     st.value = nv; // instant visual feedback
     g_app.bridge.sendCommand(CMD_SET_SLIDER, SLIDER_DEFS[sIdx].hash, 0, nv, false);
     InvalidateRect(g_app.hwnd, nullptr, FALSE);
@@ -1401,8 +1406,8 @@ static void ApplySliderDragAtX(int x) {
             int w = r.tx2 - r.tx1;
             if (w <= 0) return;
             float frac = std::max(0.0f, std::min(1.0f, float(x - r.tx1) / float(w)));
-            int ticks = (int)std::floor(frac * 20.0f - 10.0f + 0.5f);
-            SendSliderTicks(r.sliderIdx, ticks);
+            int halfTicks = (int)std::floor(frac * 40.0f - 20.0f + 0.5f);
+            SendSliderHalfTicks(r.sliderIdx, halfTicks);
             return;
         }
     }
@@ -1603,19 +1608,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     if (y >= r.y1 && y <= r.y2) {
                         if (!isRight && x >= r.capL1 && x <= r.capL2) {
                             float v = g_app.shmCopy.sliders[r.sliderIdx].value;
-                            int curT = (v >= 0.0f) ? (int)std::floor(v * 10.0f + 0.5f) : (int)std::ceil(v * 10.0f - 0.5f);
-                            SendSliderTicks(r.sliderIdx, curT - 1);
+                            int curH = (int)std::lround(v * 20.0f);
+                            SendSliderHalfTicks(r.sliderIdx, curH - 1);
                             return 0;
                         }
                         if (!isRight && x >= r.capR1 && x <= r.capR2) {
                             float v = g_app.shmCopy.sliders[r.sliderIdx].value;
-                            int curT = (v >= 0.0f) ? (int)std::floor(v * 10.0f + 0.5f) : (int)std::ceil(v * 10.0f - 0.5f);
-                            SendSliderTicks(r.sliderIdx, curT + 1);
+                            int curH = (int)std::lround(v * 20.0f);
+                            SendSliderHalfTicks(r.sliderIdx, curH + 1);
                             return 0;
                         }
                         if (x >= r.tx1 && x <= r.tx2) {
                             if (isRight) {
-                                SendSliderTicks(r.sliderIdx, 0);
+                                SendSliderHalfTicks(r.sliderIdx, 0);
                             } else {
                                 g_app.draggingSliderIdx = r.sliderIdx;
                                 SetCapture(hwnd);
@@ -1651,7 +1656,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_MOUSEWHEEL: {
-            if (g_app.activeTab == 2) {
+            if (g_app.activeTab == 1) {
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                ScreenToClient(hwnd, &pt);
+                int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                int dHalf = (delta > 0) ? 1 : -1;
+                for (const auto& r : g_app.sliderHits) {
+                    if (pt.y >= r.y1 && pt.y <= r.y2 && pt.x >= r.tx1 - 166 && pt.x <= r.capR2 + 6) {
+                        float v = g_app.shmCopy.sliders[r.sliderIdx].value;
+                        int curH = (int)std::lround(v * 20.0f);
+                        SendSliderHalfTicks(r.sliderIdx, curH + dHalf);
+                        return 0;
+                    }
+                }
+            } else if (g_app.activeTab == 2) {
                 POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
                 ScreenToClient(hwnd, &pt);
                 int delta = GET_WHEEL_DELTA_WPARAM(wParam);

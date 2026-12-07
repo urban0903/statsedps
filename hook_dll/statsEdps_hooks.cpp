@@ -59,7 +59,8 @@ struct MainThreadJob {
         JOB_NONE = 0,
         JOB_RECALC_DYNO = 1,
         JOB_FIND_PACKED16 = 2,
-        JOB_WRITE_SLIDERS_AND_RECALC = 3
+        JOB_WRITE_SLIDERS_AND_RECALC = 3,
+        JOB_INSTALL_PART_AND_RECALC = 4
     };
     struct SliderWriteOp {
         uint32_t hash = 0;
@@ -94,6 +95,23 @@ struct MainThreadJob {
     bool          updateUiWidgets = false;
     bool          doDynoRecalc = false;
     int           outWrittenCount = 0;
+    // For JOB_INSTALL_PART_AND_RECALC (atomic main-thread part install + dyno recalc)
+    uint32_t      partFeSlot = 0;
+    uint32_t      partSlotNum = 0;
+    uint32_t      partIdx = 0;
+    uint32_t      partVltSlotPtr = 0;
+    bool          partHaveVerified = false;
+    uint16_t      partNewP16 = 0xFFFFu;
+    uint32_t      partVerifiedDb[4] = {};
+    uint32_t      partRearFeSlot = 0;
+    uint32_t      partVltRearPtr = 0;
+    bool          partHaveVerifiedRear = false;
+    uint16_t      partNewRearP16 = 0xFFFFu;
+    uint32_t      partVerifiedRearDb[4] = {};
+    int           outCustApplied = 0;
+    int           outBpApplied = 0;
+    bool          outRearSynced = false;
+    bool          outDynoOk = false;
 };
 static MainThreadJob g_mtJob;
 
@@ -1257,19 +1275,8 @@ static bool EnsureVltIndexed(uint32_t seedPvehColl) {
 
 static bool IsValidBlueprint(uint32_t bp) {
     if (!IsValidPtr(bp)) return false;
-    uint32_t p0   = SafeReadU32(bp + 0x68 + 0 * 0x10 + 4);
-    uint32_t p1   = SafeReadU32(bp + 0x68 + 1 * 0x10 + 4);
-    uint32_t p2   = SafeReadU32(bp + 0x68 + 2 * 0x10 + 4);
-    uint32_t p122 = SafeReadU32(bp + 0x68 + 122 * 0x10 + 4);
-    uint32_t p123 = SafeReadU32(bp + 0x68 + 123 * 0x10 + 4);
-    if (!IsValidPtr(p0) || !IsValidPtr(p1) || !IsValidPtr(p2) || !IsValidPtr(p122) || !IsValidPtr(p123)) return false;
 
-    uint32_t cls0 = SafeReadU32(p0 + 0x14);
-    if (!IsValidPtr(cls0)) return false;
-    if (g_ws.carPartClassPtr != 0 && cls0 != g_ws.carPartClassPtr) return false;
-    if (SafeReadU32(p1 + 0x14) != cls0 || SafeReadU32(p2 + 0x14) != cls0) return false;
-    if (SafeReadU32(p122 + 0x14) != cls0 || SafeReadU32(p123 + 0x14) != cls0) return false;
-
+    // 1. Инвариантный блок ползунков тюнинга (присутствует у 100% машин в ProStreet)
     uint32_t padBuf[0x184 / 4];
     if (!SafeRead(bp + 0x2054, padBuf, sizeof(padBuf))) return false;
     if (padBuf[0] != 0 || padBuf[1] != 0) return false;
@@ -1279,7 +1286,24 @@ static bool IsValidBlueprint(uint32_t bp) {
         size_t baseI = ((0x205C - 0x2054) + i * 12) / 4;
         if (padBuf[baseI + 1] != 0 || padBuf[baseI + 2] != 0) return false;
     }
-    return true;
+
+    // 2. Проверяем достаточное число валидных CarPart* среди базовых слотов
+    // (у части машин отдельные слоты вроде спойлера/наддува могут быть nullptr — не отбрасываем их!)
+    static constexpr uint32_t kProbeSlots[] = { 0, 1, 2, 7, 9, 10, 78, 90, 122, 123, 124, 146, 148 };
+    uint32_t cls0 = g_ws.carPartClassPtr;
+    int validSlots = 0;
+    for (uint32_t sl : kProbeSlots) {
+        uint32_t p = SafeReadU32(bp + 0x68u + sl * 0x10u + 4u);
+        if (!IsValidPtr(p)) continue;
+        uint32_t c = SafeReadU32(p + 0x14u);
+        if (!IsValidPtr(c)) continue;
+        if (cls0 == 0) cls0 = c;
+        if (c == cls0) {
+            validSlots++;
+            if (validSlots >= 3) return true;
+        }
+    }
+    return false;
 }
 
 static uint32_t GetBpCarTypeId(uint32_t bp) {
@@ -1541,62 +1565,32 @@ static BOOL CALLBACK FindGameWindowProc(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
-static void ExecuteMainThreadJob() {
-    if (g_mtJob.type == MainThreadJob::JOB_FIND_PACKED16) {
-        g_mtJob.found = false;
-        if (!g_callLookupPart || g_mtJob.carType0 == 0) return;
-
-        auto tryABC = [&](uint32_t a, uint32_t b, uint32_t c, bool requireExactW1) -> bool {
-            uint32_t tmp[4] = { 0, 0, 0, 0 };
-            if (g_callLookupPart(reinterpret_cast<uint32_t>(tmp), g_mtJob.carType0, a, b, c, g_mtJob.feSlot) != 0) {
-                if ((tmp[0] & 0xFFu) != 0 && (tmp[2] & 0xFFFFu) == g_mtJob.targetIdx) {
-                    if (!requireExactW1 || !IsValidPtr(g_mtJob.targetW1) || tmp[1] == g_mtJob.targetW1) {
-                        g_mtJob.outPacked = static_cast<uint16_t>(((a & 0xFFu) << 8) | ((b & 0xFu) << 4) | (c & 0xFu));
-                        std::memcpy(g_mtJob.outDbPart, tmp, 16);
-                        g_mtJob.found = true;
-                        return true;
-                    }
-                }
-            }
-            return false;
-        };
-
-        uint32_t curA = (g_mtJob.curPacked != 0xFFFFu) ? ((g_mtJob.curPacked >> 8) & 0xFFu) : 0u;
-        uint32_t curB = (g_mtJob.curPacked != 0xFFFFu) ? ((g_mtJob.curPacked >> 4) & 0xFu)  : 0u;
-        uint32_t idx  = g_mtJob.targetIdx & 0xFu;
-
-        for (int pass = 0; pass < 2; ++pass) {
-            bool exactW1 = (pass == 0);
-            // 1) Мгновенная проверка текущего 'a' (например 0x66 для двигателя) с новым c = targetIdx!
-            if (g_mtJob.curPacked != 0xFFFFu) {
-                if (tryABC(curA, curB, idx, exactW1)) return;
-                if (curB != 0 && tryABC(curA, 0, idx, exactW1)) return;
-                for (uint32_t b = 0; b < 16; ++b) if (tryABC(curA, b, idx, exactW1)) return;
-                for (uint32_t c = 0; c < 16; ++c) if (tryABC(curA, idx, c, exactW1)) return;
-            }
-            // 2) Полный перебор 'a' = 0..255 с (a, 0, targetIdx) — находит любую деталь даже из пустого слота 0xFFFF!
-            for (uint32_t a = 0; a < 256; ++a) {
-                if (tryABC(a, 0, idx, exactW1)) return;
-            }
-            // 3) Запасной перебор 'a' = 0..255 с b = 1..3 (варианты вроде Widebody / Carbon)
-            for (uint32_t b = 1; b <= 3; ++b) {
-                for (uint32_t a = 0; a < 256; ++a) {
-                    if (tryABC(a, b, idx, exactW1)) return;
-                }
-            }
-        }
-        return;
+// Leaf SEH wrappers (no C++ objects with destructors -> safe under /EHsc)
+static bool SafeCallLookupPart(uint32_t outPart[4], uint32_t carType0, uint32_t a, uint32_t b, uint32_t c, uint32_t feSlot) {
+    if (!g_callLookupPart) return false;
+#if defined(_MSC_VER)
+    __try {
+        return g_callLookupPart(reinterpret_cast<uint32_t>(outPart), carType0, a, b, c, feSlot) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
+#else
+    return g_callLookupPart(reinterpret_cast<uint32_t>(outPart), carType0, a, b, c, feSlot) != 0;
+#endif
+}
 
-    auto runDynoRecalcNow = [&](uint32_t bpAddr, uint32_t pvehArg, uint32_t mode) {
-        if (!g_callThis0 || !g_callThis1 || !g_callThis2) return;
-        if (!IsValidPtr(bpAddr) || pvehArg == 0) return;
-
+static bool SafeRunDynoRecalcLeaf(uint32_t bpAddr, uint32_t pvehArg, uint32_t mode) {
+    if (!g_callThis0 || !g_callThis1 || !g_callThis2) return false;
+    if (!IsValidPtr(bpAddr) || pvehArg == 0) return false;
+#if defined(_MSC_VER)
+    __try {
+#endif
         alignas(16) uint8_t attribInst[0x40] = {};
         alignas(16) uint8_t ratingObj[0x200] = {};
         alignas(16) uint8_t carWrap[0x40]    = {};
 
         g_inSelfDynoRecalc = 1;
+        bool ok = false;
         g_callThis2(g_nfsBase + 0x2380u, attribInst, pvehArg, 0u);
         if (*reinterpret_cast<uint32_t*>(attribInst) != 0) {
             uint32_t okB = g_callThis2(g_nfsBase + 0x38EB80u, reinterpret_cast<void*>(bpAddr),
@@ -1611,12 +1605,80 @@ static void ExecuteMainThreadJob() {
                         // Вызывает 0072E890 -> срабатывает наш OnGarageMain и мгновенно обновляет P1..P7, V и Дино!
                         g_callThis1(g_nfsBase + 0x32E890u, ratingObj, wrapPtr);
                         g_callThis0(g_nfsBase + 0x18E3B0u, carWrap);
+                        ok = true;
                     }
                 }
             }
             g_callThis0(g_nfsBase + 0x1301F0u, attribInst);
         }
         g_inSelfDynoRecalc = 0;
+        return ok;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_inSelfDynoRecalc = 0;
+        return false;
+    }
+#endif
+}
+
+static void ExecuteMainThreadJob() {
+    if (g_mtJob.type == MainThreadJob::JOB_FIND_PACKED16) {
+        g_mtJob.found = false;
+        if (!g_callLookupPart || g_mtJob.carType0 == 0 || g_mtJob.targetIdx >= 16u) return;
+
+        int targetCat = IsValidPtr(g_mtJob.targetW1) ? ClassifyPartCategory(g_mtJob.targetW1) : -1;
+
+        auto tryABC = [&](uint32_t a, uint32_t b, uint32_t c, bool requireExactW1) -> bool {
+            uint32_t tmp[4] = { 0, 0, 0, 0 };
+            if (!SafeCallLookupPart(tmp, g_mtJob.carType0, a, b, c, g_mtJob.feSlot)) return false;
+            if ((tmp[0] & 0xFFu) == 0 || (tmp[2] & 0xFFFFu) != g_mtJob.targetIdx) return false;
+            if (!IsValidPtr(tmp[1])) return false;
+            if (g_ws.carPartClassPtr != 0 && SafeReadU32(tmp[1] + 0x14u) != g_ws.carPartClassPtr) return false;
+
+            if (IsValidPtr(g_mtJob.targetW1)) {
+                if (requireExactW1) {
+                    if (tmp[1] != g_mtJob.targetW1) return false;
+                } else {
+                    // Никогда не принимаем чужую категорию детали — иначе игра вылетит при рендере/BuildCarSpec!
+                    if (targetCat >= 0 && ClassifyPartCategory(tmp[1]) != targetCat) return false;
+                    uint32_t dArr = 0, cnt = 0;
+                    GetPartPhysicsArrayInfo(tmp[1], dArr, cnt);
+                    if (cnt > 0 && g_mtJob.targetIdx >= cnt) return false;
+                }
+            }
+
+            g_mtJob.outPacked = static_cast<uint16_t>(((a & 0xFFu) << 8) | ((b & 0xFu) << 4) | (c & 0xFu));
+            std::memcpy(g_mtJob.outDbPart, tmp, 16);
+            g_mtJob.found = true;
+            return true;
+        };
+
+        uint32_t curA = (g_mtJob.curPacked != 0xFFFFu) ? ((g_mtJob.curPacked >> 8) & 0xFFu) : 0u;
+        uint32_t curB = (g_mtJob.curPacked != 0xFFFFu) ? ((g_mtJob.curPacked >> 4) & 0xFu)  : 0u;
+        uint32_t idx  = g_mtJob.targetIdx & 0xFu;
+
+        for (int pass = 0; pass < 2; ++pass) {
+            bool exactW1 = (pass == 0);
+            if (g_mtJob.curPacked != 0xFFFFu) {
+                if (tryABC(curA, curB, idx, exactW1)) return;
+                if (curB != 0 && tryABC(curA, 0, idx, exactW1)) return;
+                for (uint32_t b = 0; b < 16; ++b) if (tryABC(curA, b, idx, exactW1)) return;
+                for (uint32_t c = 0; c < 16; ++c) if (tryABC(curA, idx, c, exactW1)) return;
+            }
+            for (uint32_t a = 0; a < 256; ++a) {
+                if (tryABC(a, 0, idx, exactW1)) return;
+            }
+            for (uint32_t b = 1; b <= 3; ++b) {
+                for (uint32_t a = 0; a < 256; ++a) {
+                    if (tryABC(a, b, idx, exactW1)) return;
+                }
+            }
+        }
+        return;
+    }
+
+    auto runDynoRecalcNow = [&](uint32_t bpAddr, uint32_t pvehArg, uint32_t mode) -> bool {
+        return SafeRunDynoRecalcLeaf(bpAddr, pvehArg, mode);
     };
 
     if (g_mtJob.type == MainThreadJob::JOB_RECALC_DYNO) {
@@ -1682,6 +1744,96 @@ static void ExecuteMainThreadJob() {
 
         if (g_mtJob.outWrittenCount > 0 && g_mtJob.doDynoRecalc) {
             runDynoRecalcNow(g_mtJob.bpAddr, g_mtJob.pvehArg, g_mtJob.mode);
+        }
+        return;
+    }
+
+    if (g_mtJob.type == MainThreadJob::JOB_INSTALL_PART_AND_RECALC) {
+        g_mtJob.outCustApplied = 0;
+        g_mtJob.outBpApplied   = 0;
+        g_mtJob.outRearSynced  = false;
+        g_mtJob.outDynoOk      = false;
+
+        // 1. Запись подтверждённого 16-битного кода в постоянные FECustomizationRecord на главном потоке
+        if (g_mtJob.partHaveVerified) {
+            for (int c = 0; c < g_mtJob.crTargetCount; ++c) {
+                uint32_t cr = g_mtJob.crTargets[c];
+                if (SafeWrite(cr + 0x34u + g_mtJob.partFeSlot * 2u, &g_mtJob.partNewP16, 2)) {
+                    g_mtJob.outCustApplied++;
+                }
+                if (g_mtJob.partHaveVerifiedRear && g_mtJob.partRearFeSlot != 0) {
+                    SafeWrite(cr + 0x34u + g_mtJob.partRearFeSlot * 2u, &g_mtJob.partNewRearP16, 2);
+                }
+            }
+        }
+
+        // 2. Атомарная запись в живые копии Blueprint на главном потоке игры
+        uint32_t off = 0x58u + g_mtJob.partFeSlot * 0x10u;
+        for (int b = 0; b < g_mtJob.bpTargetCount; ++b) {
+            uint32_t bp = g_mtJob.bpTargets[b];
+            if (!IsValidPtr(bp)) continue;
+
+            if (g_mtJob.partHaveVerified && IsValidPtr(g_mtJob.partVerifiedDb[1])) {
+                uint32_t dbCopy[4];
+                std::memcpy(dbCopy, g_mtJob.partVerifiedDb, 16);
+                dbCopy[0] = (dbCopy[0] & 0xFFFFFF00u) | 1u;
+                if (SafeWrite(bp + off, dbCopy, 16)) g_mtJob.outBpApplied++;
+            } else {
+                uint32_t curW1 = SafeReadU32(bp + off + 0x04u);
+                uint32_t curW2 = SafeReadU32(bp + off + 0x08u);
+                uint32_t effW1 = curW1;
+                bool needW1 = !IsValidPtr(curW1);
+                if (!needW1) {
+                    uint32_t dArr = 0, bpCnt = 0;
+                    GetPartPhysicsArrayInfo(curW1, dArr, bpCnt);
+                    if (bpCnt <= g_mtJob.partIdx || (g_mtJob.partIdx > 0 && bpCnt <= 1)) needW1 = true;
+                    else if (g_mtJob.partSlotNum == 7u) {
+                        uint32_t pl = SafeReadU32(curW1 + 0x18u);
+                        if (IsValidPtr(pl) && TryReadAsciiSafe(SafeReadU32(pl + 0x10u)) == "WIDEBODY") needW1 = true;
+                    }
+                }
+                if (needW1 && IsValidPtr(g_mtJob.partVltSlotPtr)) {
+                    effW1 = g_mtJob.partVltSlotPtr;
+                }
+                // Проверяем границы массива детали, чтобы никогда не записать несуществующий индекс!
+                uint32_t chkArr = 0, chkCnt = 0;
+                if (IsValidPtr(effW1)) GetPartPhysicsArrayInfo(effW1, chkArr, chkCnt);
+                if (IsValidPtr(effW1) && (chkCnt == 0 || g_mtJob.partIdx < chkCnt)) {
+                    if (effW1 != curW1) SafeWriteU32(bp + off + 0x04u, effW1);
+                    uint32_t newW2 = g_mtJob.partIdx;
+                    if (g_mtJob.partSlotNum == 7u || g_mtJob.partSlotNum == 90u) newW2 = g_mtJob.partIdx;
+                    else if (g_mtJob.partSlotNum == 78u) newW2 = (g_mtJob.partIdx == 0) ? 0u : ((((curW2 >> 16) & 1u) ? 0x00010000u : 0u) + g_mtJob.partIdx);
+                    else newW2 = (curW2 & 0xFFFF0000u) + g_mtJob.partIdx;
+                    if (SafeWriteU32(bp + off + 0x08u, newW2)) g_mtJob.outBpApplied++;
+                }
+            }
+
+            if (g_mtJob.partFeSlot == 10u && g_mtJob.partRearFeSlot != 0) {
+                uint32_t rOff = 0x58u + g_mtJob.partRearFeSlot * 0x10u;
+                if (g_mtJob.partHaveVerifiedRear && IsValidPtr(g_mtJob.partVerifiedRearDb[1])) {
+                    uint32_t rCopy[4];
+                    std::memcpy(rCopy, g_mtJob.partVerifiedRearDb, 16);
+                    rCopy[0] = (rCopy[0] & 0xFFFFFF00u) | 1u;
+                    if (SafeWrite(bp + rOff, rCopy, 16)) g_mtJob.outRearSynced = true;
+                } else {
+                    uint32_t rW1 = SafeReadU32(bp + rOff + 0x04u);
+                    uint32_t dArr = 0, rCnt = 0;
+                    if (IsValidPtr(rW1)) GetPartPhysicsArrayInfo(rW1, dArr, rCnt);
+                    if ((rCnt <= g_mtJob.partIdx || (g_mtJob.partIdx > 0 && rCnt <= 1)) && IsValidPtr(g_mtJob.partVltRearPtr)) {
+                        SafeWriteU32(bp + rOff + 0x04u, g_mtJob.partVltRearPtr);
+                        GetPartPhysicsArrayInfo(g_mtJob.partVltRearPtr, dArr, rCnt);
+                    }
+                    if (rCnt == 0 || g_mtJob.partIdx < rCnt) {
+                        SafeWriteU32(bp + rOff + 0x08u, (SafeReadU32(bp + rOff + 0x08u) & 0xFFFF0000u) + g_mtJob.partIdx);
+                        g_mtJob.outRearSynced = true;
+                    }
+                }
+            }
+        }
+
+        // 3. Мгновенный Dyno-пересчёт в том же безопасном main-thread кадре (под SEH)
+        if (g_mtJob.outBpApplied > 0 && g_mtJob.doDynoRecalc) {
+            g_mtJob.outDynoOk = runDynoRecalcNow(g_mtJob.bpAddr, g_mtJob.pvehArg, g_mtJob.mode);
         }
         return;
     }
@@ -2411,70 +2563,68 @@ static void HandleCommand(
             haveVerifiedRear = findPacked16Safe(rearBrakeFeSlot, vltRearBrakePtr, idx, seedRearP, newRearP16, verifiedRearPart);
         }
 
-        // 3. Пишем подтверждённый 16-битный код во ВСЕ постоянные FECustomizationRecord (UserProfile + Гараж)
-        int custApplied = 0;
-        if (haveVerifiedPart) {
-            for (uint32_t cr : targetCrs) {
-                if (SafeWrite(cr + 0x34u + feSlot * 2u, &newMainP16, 2)) custApplied++;
-                if (haveVerifiedRear && rearBrakeFeSlot != 0) {
-                    SafeWrite(cr + 0x34u + rearBrakeFeSlot * 2u, &newRearP16, 2);
-                }
-            }
+        // 3–5. Атомарно устанавливаем деталь (FECustomizationRecord + живые Blueprint) и пересчитываем Дино на ГЛАВНОМ потоке!
+        g_mtJob = MainThreadJob{};
+        g_mtJob.type                 = MainThreadJob::JOB_INSTALL_PART_AND_RECALC;
+        g_mtJob.partFeSlot           = feSlot;
+        g_mtJob.partSlotNum          = slotNum;
+        g_mtJob.partIdx              = idx;
+        g_mtJob.partVltSlotPtr       = vltSlotPtr;
+        g_mtJob.partHaveVerified     = haveVerifiedPart;
+        g_mtJob.partNewP16           = newMainP16;
+        std::memcpy(g_mtJob.partVerifiedDb, verifiedDbPart, 16);
+        g_mtJob.partRearFeSlot       = rearBrakeFeSlot;
+        g_mtJob.partVltRearPtr       = vltRearBrakePtr;
+        g_mtJob.partHaveVerifiedRear = haveVerifiedRear;
+        g_mtJob.partNewRearP16       = newRearP16;
+        std::memcpy(g_mtJob.partVerifiedRearDb, verifiedRearPart, 16);
+
+        // Добавляем только подтверждённые записи карьеры и только живые Blueprint того же ctHash + mode
+        uint32_t directCr = LookupCustRecForBp(primaryBp);
+        if (IsValidPtr(directCr) && IsLiveCustRec(directCr, bpCarType0)) {
+            g_mtJob.crTargets[g_mtJob.crTargetCount++] = directCr;
+        }
+        for (uint32_t cr : targetCrs) {
+            if (g_mtJob.crTargetCount >= MainThreadJob::MAX_BATCH_CRS) break;
+            bool dup = false;
+            for (int k = 0; k < g_mtJob.crTargetCount; ++k) if (g_mtJob.crTargets[k] == cr) { dup = true; break; }
+            if (!dup) g_mtJob.crTargets[g_mtJob.crTargetCount++] = cr;
         }
 
-        // 4. Обновляем ВСЕ живые копии Blueprint (bp + 0x58 + feSlot * 0x10)
-        int applied = 0; bool rearSynced = false;
-        for (uint32_t bp : bps) {
-            uint32_t off = 0x58u + feSlot * 0x10u;
-            if (haveVerifiedPart) {
-                verifiedDbPart[0] = (verifiedDbPart[0] & 0xFFFFFF00u) | 1u;
-                SafeWrite(bp + off, verifiedDbPart, 16);
-                applied++;
-            } else {
-                uint32_t curW1 = SafeReadU32(bp + off + 0x04), curW2 = SafeReadU32(bp + off + 0x08);
-                bool needW1 = !IsValidPtr(curW1);
-                if (!needW1) {
-                    uint32_t dArr = 0, bpCnt = 0; GetPartPhysicsArrayInfo(curW1, dArr, bpCnt);
-                    if (bpCnt <= idx || (idx > 0 && bpCnt <= 1)) needW1 = true;
-                    else if (slotNum == 7) {
-                        uint32_t pl = SafeReadU32(curW1 + 0x18);
-                        if (IsValidPtr(pl) && TryReadAsciiSafe(SafeReadU32(pl + 0x10)) == "WIDEBODY") needW1 = true;
-                    }
-                }
-                if (needW1 && IsValidPtr(vltSlotPtr)) SafeWriteU32(bp + off + 0x04, vltSlotPtr);
+        auto addInstallBp = [&](uint32_t bp) {
+            if (!IsValidPtr(bp) || g_mtJob.bpTargetCount >= MainThreadJob::MAX_BATCH_BPS) return;
+            if (SafeReadU32(bp) != bpCarType0) return;
+            uint32_t m = SafeReadU32(bp + 0x2050u);
+            if (m <= 3u && bpMode <= 3u && m != bpMode) return;
+            for (int k = 0; k < g_mtJob.bpTargetCount; ++k) if (g_mtJob.bpTargets[k] == bp) return;
+            g_mtJob.bpTargets[g_mtJob.bpTargetCount++] = bp;
+        };
+        addInstallBp(primaryBp);
+        if (inTuningUi && IsValidPtr(g_tuningScreenPtr)) {
+            uint32_t tsBp = g_tuningScreenPtr + 0xE0u;
+            if (IsValidBlueprint(tsBp)) addInstallBp(tsBp);
+        }
+        for (uint32_t bp : bps) addInstallBp(bp);
 
-                uint32_t newW2 = idx;
-                if (slotNum == 7 || slotNum == 90) newW2 = idx;
-                else if (slotNum == 78) newW2 = (idx == 0) ? 0u : ((((curW2 >> 16) & 1u) ? 0x00010000u : 0u) + idx);
-                else newW2 = (curW2 & 0xFFFF0000u) + idx;
-                SafeWriteU32(bp + off + 0x08, newW2);
-                applied++;
-            }
-
-            if (feSlot == 10u && rearBrakeFeSlot != 0) {
-                uint32_t rOff = 0x58u + rearBrakeFeSlot * 0x10u;
-                if (haveVerifiedRear) {
-                    verifiedRearPart[0] = (verifiedRearPart[0] & 0xFFFFFF00u) | 1u;
-                    SafeWrite(bp + rOff, verifiedRearPart, 16);
-                    rearSynced = true;
-                } else {
-                    uint32_t rW1 = SafeReadU32(bp + rOff + 0x04);
-                    uint32_t dArr = 0, rCnt = 0;
-                    if (IsValidPtr(rW1)) GetPartPhysicsArrayInfo(rW1, dArr, rCnt);
-                    if ((rCnt <= idx || (idx > 0 && rCnt <= 1)) && IsValidPtr(vltRearBrakePtr)) {
-                        SafeWriteU32(bp + rOff + 0x04, vltRearBrakePtr);
-                        GetPartPhysicsArrayInfo(vltRearBrakePtr, dArr, rCnt);
-                    }
-                    if (rCnt == 0 || idx < rCnt) {
-                        SafeWriteU32(bp + rOff + 0x08, (SafeReadU32(bp + rOff + 0x08) & 0xFFFF0000u) + idx);
-                        rearSynced = true;
-                    }
-                }
-            }
+        uint32_t pvehArg = 0;
+        auto itPveh = g_ws.pvehArgByCtHash.find(bpCarType0);
+        if (itPveh != g_ws.pvehArgByCtHash.end()) pvehArg = itPveh->second;
+        else if (g_lastPvehArg != 0 && (g_lastPvehArgBp == primaryBp || g_ws.activeBpAddr == primaryBp)) pvehArg = g_lastPvehArg;
+        if (pvehArg != 0) {
+            g_mtJob.bpAddr       = primaryBp;
+            g_mtJob.pvehArg      = pvehArg;
+            g_mtJob.mode         = (bpMode <= 3u) ? bpMode : g_ws.activeMode;
+            g_mtJob.doDynoRecalc = true;
         }
 
-        // 5. Мгновенный живой пересчёт диностенда на главном потоке (обновляет колонку «Текущее» сразу!)
-        bool dynoOk = TriggerLiveDynoRecalc(primaryBp);
+        int custApplied = 0, applied = 0;
+        bool rearSynced = false, dynoOk = false;
+        if (RunMainThreadJob(800u)) {
+            custApplied = g_mtJob.outCustApplied;
+            applied     = g_mtJob.outBpApplied;
+            rearSynced  = g_mtJob.outRearSynced;
+            dynoOk      = g_mtJob.outDynoOk;
+        }
 
         if (!inTuningUi) { g_ws.curBounds.clear(); g_ws.hasLiveBounds = false; }
         g_ws.lastCatalogKeyHash = 0;
@@ -2569,12 +2719,14 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
                 chainStr += fullStatic[i];
             }
         } else if (g_ws.vltReady) {
-            // Мгновенный автодетект активного авто из статической таблицы (nfs.exe+6EAA54/50/4C) ДО первого кадра дино!
-            uint32_t bootBp = 0;
-            uint32_t statAddrs[3] = { g_nfsBase + 0x6EAA54u, g_nfsBase + 0x6EAA50u, g_nfsBase + 0x6EAA4Cu };
-            for (uint32_t sa : statAddrs) {
-                uint32_t p = SafeReadU32(sa);
-                if (IsValidBlueprint(p)) { bootBp = p; break; }
+            // Мгновенный автодетект активного авто из GarageDirect или статической таблицы ДО первого кадра дино!
+            uint32_t bootBp = hasDirectCar ? directCar.bpPtr : 0u;
+            if (bootBp == 0) {
+                uint32_t statAddrs[3] = { g_nfsBase + 0x6EAA54u, g_nfsBase + 0x6EAA50u, g_nfsBase + 0x6EAA4Cu };
+                for (uint32_t sa : statAddrs) {
+                    uint32_t p = SafeReadU32(sa);
+                    if (IsValidBlueprint(p)) { bootBp = p; break; }
+                }
             }
             if (bootBp != 0) {
                 uint32_t bt = GetBpCarTypeId(bootBp);
@@ -2582,8 +2734,8 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
                 if (!idHash.empty()) {
                     baseHash = idHash;
                     varHash  = idHash;
-                    chainStr = idHash + " (BP-старт)";
-                    uint32_t bm = SafeReadU32(bootBp + 0x2050);
+                    chainStr = idHash + (hasDirectCar ? " (GarageDirect)" : " (BP-старт)");
+                    uint32_t bm = hasDirectCar ? directCar.carMode : SafeReadU32(bootBp + 0x2050);
                     if (bm <= 3u) localSnap.carMode = bm;
                 }
             }
@@ -2657,14 +2809,30 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         std::string bpSourceLabel;
         uint32_t activeBp = 0;
 
-        // Пункт 1: в Гараже и Тюнинге используем точный Blueprint* из [EBP-0x32C]+0x2C напрямую,
-        // без ожидания входа в Autosculpt и без 2-гигабайтного скана кучи.
-        bool canUseDirectBp = hasDirectCar && (g_ws.pinnedBpAddr == 0) &&
-                              (g_monCtxMode == CTX_GARAGE || g_monCtxMode == CTX_TUNING_UI || inTuningUi);
+        // 1. В экране Тюнинга приоритет — встроенный рабочий Blueprint (TuningScreen + 0xE0),
+        //    чтобы ползунки всегда читались и писались без задержек и рассинхрона.
+        if (inTuningUi && g_ws.pinnedBpAddr == 0 && IsValidPtr(g_tuningScreenPtr)) {
+            uint32_t tsBp = g_tuningScreenPtr + 0xE0u;
+            if (IsValidBlueprint(tsBp)) {
+                activeBp = tsBp;
+                candCount = 1;
+                candIdx = 0;
+                bpSourceLabel = "TuningScreenBP";
+            }
+        }
+
+        // 2. В Гараже / Магазине / Стайлинге используем точный Blueprint* из [EBP-0x32C]+0x2C напрямую,
+        //    без ожидания входа в Autosculpt и без 2-гигабайтного скана кучи.
+        bool canUseDirectBp = (activeBp == 0) && hasDirectCar && (g_ws.pinnedBpAddr == 0) &&
+                              (g_monCtxMode == CTX_GARAGE || g_monCtxMode == CTX_TUNING_UI ||
+                               g_monCtxMode == CTX_CARLOT || g_monCtxMode == CTX_SHOP);
         if (canUseDirectBp) {
             uint32_t dType = GetBpCarTypeId(directCar.bpPtr);
             std::string dHash = IdentifyBpCarModel(directCar.bpPtr, dType);
-            if (g_ws.activeCanonHash.empty() || dHash.empty() || dHash == g_ws.activeCanonHash) {
+            bool hashOk = g_ws.activeCanonHash.empty() ||
+                          (!dHash.empty() && dHash == g_ws.activeCanonHash) ||
+                          (dHash.empty() && (now - directCar.tick) < 5000u && directCar.carMode == g_ws.activeMode);
+            if (hashOk) {
                 activeBp = directCar.bpPtr;
                 candCount = 1;
                 candIdx = 0;
