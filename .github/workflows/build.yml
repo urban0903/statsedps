@@ -30,9 +30,22 @@ jobs:
       - name: Package output files
         shell: pwsh
         run: |
+          Write-Host "Files in build\Release:"
+          Get-ChildItem build\Release
+
           New-Item -ItemType Directory -Force -Path dist\scripts | Out-Null
           Copy-Item build\Release\statsEdps.exe dist\statsEdps.exe -Force
-          Copy-Item build\Release\statsEdps.asi dist\scripts\statsEdps.asi -Force
+
+          if (Test-Path build\Release\statsEdps.asi) {
+            Copy-Item build\Release\statsEdps.asi dist\scripts\statsEdps.asi -Force
+          } elseif (Test-Path build\Release\statsEdps_hooks.dll) {
+            Write-Host "Note: renaming build\Release\statsEdps_hooks.dll -> dist\scripts\statsEdps.asi"
+            Copy-Item build\Release\statsEdps_hooks.dll dist\scripts\statsEdps.asi -Force
+          } else {
+            Write-Error "Neither statsEdps.asi nor statsEdps_hooks.dll was found in build\Release!"
+            exit 1
+          }
+
           Get-ChildItem -Recurse dist
 
       - name: Upload build artifact
