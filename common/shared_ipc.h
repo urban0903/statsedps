@@ -200,6 +200,9 @@ struct ShmSharedState {
     uint8_t previewTargetIdx;
     uint8_t previewPad;
     float   previewVals[21];
+    uint32_t hasRatingBounds; // 1 = движковые V_min / V_max из 0x0072F200
+    float    ratingVMin;
+    float    ratingVMax;
 
     // --- Catalog state (seqlock, updated only when car or w1 changes) ---
     volatile uint32_t catalogSeq;

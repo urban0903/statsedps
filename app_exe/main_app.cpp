@@ -123,6 +123,10 @@ enum BtnId {
     BTN_SPLINE_PREV,
     BTN_SPLINE_NEXT,
     BTN_SPLINE_DIR,
+    BTN_SPLINE_LAPS_DEC,
+    BTN_SPLINE_LAPS_EDIT,
+    BTN_SPLINE_LAPS_INC,
+    BTN_SPLINE_TA_TOGGLE,
 };
 
 struct ModeMeta {
@@ -223,7 +227,39 @@ struct AppState {
     int scrollDiff = 0;
     int scrollInstallList = 0;
     int selectedSplineIdx = 0;
+    int lastSyncedSplineIdx = -1;
+    int calcLaps = 1;
+    bool calcTimeAttack = false;
+    bool editingLaps = false;
+    std::string lapsEditBuf;
     uint64_t lastDetailStateHash = 0;
+
+    void syncSplineParams() {
+        int nTr = static_cast<int>(dbs.splineDB.tracks.size());
+        if (nTr <= 0) {
+            lastSyncedSplineIdx = -1;
+            editingLaps = false;
+            lapsEditBuf.clear();
+            return;
+        }
+        selectedSplineIdx = std::max(0, std::min(selectedSplineIdx, nTr - 1));
+        const auto& tr = dbs.splineDB.tracks[selectedSplineIdx];
+        calcLaps = std::max(1, tr.laps);
+        calcTimeAttack = (tr.raceMode == 12);
+        editingLaps = false;
+        lapsEditBuf.clear();
+        lastSyncedSplineIdx = selectedSplineIdx;
+    }
+
+    void commitLapsEdit() {
+        if (!editingLaps) return;
+        if (!lapsEditBuf.empty()) {
+            int v = std::atoi(lapsEditBuf.c_str());
+            if (v > 0) calcLaps = std::max(1, std::min(99, v));
+        }
+        editingLaps = false;
+        lapsEditBuf.clear();
+    }
 
     // Tab 1: Baseline sliders (for change highlight & revert) + active Autosculpt tab
     bool hasBaseSliders = false;
@@ -1202,17 +1238,42 @@ static void PaintTabFormulas(HDC hdc, int x0, int y0, int W, int H) {
     DrawBox(hdc, x0 + 12, barY, x0 + W - 12, barY + barH, Col::HEADER_BG, Col::BORDER);
     const auto& tracks = g_app.dbs.splineDB.tracks;
     int nTr = static_cast<int>(tracks.size());
-    if (nTr > 0) g_app.selectedSplineIdx = std::max(0, std::min(g_app.selectedSplineIdx, nTr - 1));
+    if (nTr > 0) {
+        g_app.selectedSplineIdx = std::max(0, std::min(g_app.selectedSplineIdx, nTr - 1));
+        if (g_app.lastSyncedSplineIdx != g_app.selectedSplineIdx) {
+            g_app.syncSplineParams();
+        }
+    }
 
     DrawTextUtf8(hdc, x0 + 18, barY + 7, "Трасса (сплайн):", g_app.fnt8B, Col::DIM);
     DrawButton(hdc, BTN_SPLINE_PREV, x0 + 124, barY + 3, x0 + 148, barY + barH - 3, "◄", Col::BORDER, nTr > 1 ? Col::TEXT : Col::DIM, g_app.fnt7B);
     DrawButton(hdc, BTN_SPLINE_NEXT, x0 + 151, barY + 3, x0 + 175, barY + barH - 3, "►", Col::BORDER, nTr > 1 ? Col::TEXT : Col::DIM, g_app.fnt7B);
 
-    char trTitle[192];
+    bool trIsGrip = (nTr > 0) && tracks[g_app.selectedSplineIdx].isGripLike();
+    int  effLaps  = trIsGrip ? std::max(1, g_app.calcLaps) : ((nTr > 0) ? tracks[g_app.selectedSplineIdx].laps : 1);
+    int  effMode  = trIsGrip ? (g_app.calcTimeAttack ? 12 : 6) : -1;
+
+    bool hasRB = has && (g_app.shmCopy.hasRatingBounds != 0);
+    float rVMin = g_app.shmCopy.ratingVMin;
+    float rVMax = g_app.shmCopy.ratingVMax;
+    std::string bhStr(g_app.shmCopy.baseHash);
+    bool isCcx = (bhStr == "B549BBCC" || bhStr == "b549bbcc");
+
+    SplineSimResult simCur, simPrev;
+    if (has && nTr > 0) {
+        const auto& tr = tracks[g_app.selectedSplineIdx];
+        simCur = tr.simulate(c, rawMode, trIsGrip ? effLaps : 0, effMode, hasRB, rVMin, rVMax, isCcx);
+        if (isPrev) simPrev = tr.simulate(p, rawMode, trIsGrip ? effLaps : 0, effMode, hasRB, rVMin, rVMax, isCcx);
+    }
+
+    char trTitle[256];
     if (nTr > 0) {
         const auto& tr = tracks[g_app.selectedSplineIdx];
-        std::snprintf(trTitle, sizeof(trTitle), "%s  [%s | %d кр. | %.2f км]   (%d/%d)",
-                      tr.trackName.c_str(), tr.modeLabel(), tr.laps, tr.distEngineM / 1000.0f,
+        float oneLapKm = (tr.laps > 0) ? (tr.distEngineM / (1000.0f * static_cast<float>(tr.laps))) : (tr.distEngineM / 1000.0f);
+        float shownKm  = trIsGrip ? (oneLapKm * static_cast<float>(effLaps)) : (tr.distEngineM / 1000.0f);
+        const std::string& shownName = !tr.displayName.empty() ? tr.displayName : tr.trackName;
+        std::snprintf(trTitle, sizeof(trTitle), "%s  [%s | %d кр. | %.2f км]  (%d/%d)",
+                      shownName.c_str(), tr.modeLabel(trIsGrip && g_app.calcTimeAttack), effLaps, shownKm,
                       g_app.selectedSplineIdx + 1, nTr);
     } else {
         std::snprintf(trTitle, sizeof(trTitle), "База сплайнов пуста — положи db_*.txt в папку splines\\");
@@ -1230,14 +1291,27 @@ static void PaintTabFormulas(HDC hdc, int x0, int y0, int W, int H) {
     DrawBox(hdc, x0 + 12, cardY, midX - 5, cardY + 22, Col::ROW_B, Col::BORDER);
     DrawTextUtf8(hdc, x0 + 20, cardY + 4, "РЕКОМЕНДУЕМОЕ ВРЕМЯ ПО СПЛАЙНУ ТРАССЫ", g_app.fnt8B, Col::SLIDER_POS);
 
-    SplineSimResult simCur, simPrev;
-    if (has && nTr > 0) {
-        const auto& tr = tracks[g_app.selectedSplineIdx];
-        simCur = tr.simulate(c, rawMode);
-        if (isPrev) simPrev = tr.simulate(p, rawMode);
-    }
+    int yL = cardY + 28;
+    if (nTr > 0 && trIsGrip) {
+        // Панель параметров Грипа: ввод числа кругов + чекбокс Time Attack
+        DrawBox(hdc, x0 + 18, yL, midX - 11, yL + 26, Col::ROW_B, Col::BORDER);
+        DrawTextUtf8(hdc, x0 + 26, yL + 6, "Круги:", g_app.fnt8B, Col::DIM);
+        DrawButton(hdc, BTN_SPLINE_LAPS_DEC, x0 + 74, yL + 3, x0 + 96, yL + 23, "−", Col::BORDER, g_app.calcLaps > 1 ? Col::TEXT : Col::DIM, g_app.fnt8B);
+        std::string lapTxt = g_app.editingLaps ? (g_app.lapsEditBuf + "|") : std::to_string(g_app.calcLaps);
+        DrawButton(hdc, BTN_SPLINE_LAPS_EDIT, x0 + 99, yL + 3, x0 + 143, yL + 23, lapTxt.c_str(),
+                   g_app.editingLaps ? Col::NUM : Col::BORDER,
+                   g_app.editingLaps ? Col::NUM : Col::TEXT, g_app.fnt9B);
+        DrawButton(hdc, BTN_SPLINE_LAPS_INC, x0 + 146, yL + 3, x0 + 168, yL + 23, "+", Col::BORDER, g_app.calcLaps < 99 ? Col::TEXT : Col::DIM, g_app.fnt8B);
 
-    int yL = cardY + 30;
+        const char* taLbl = g_app.calcTimeAttack ? "[✓] Time Attack" : "[  ] Time Attack";
+        DrawButton(hdc, BTN_SPLINE_TA_TOGGLE, x0 + 184, yL + 3, x0 + 314, yL + 23, taLbl,
+                   g_app.calcTimeAttack ? Col::SLIDER_POS : Col::BORDER,
+                   g_app.calcTimeAttack ? Col::SLIDER_POS : Col::DIM, g_app.fnt8B);
+        if (g_app.editingLaps) {
+            DrawTextUtf8(hdc, x0 + 322, yL + 6, "Enter", g_app.fnt7B, Col::NUM);
+        }
+        yL += 32;
+    }
     if (nTr == 0) {
         DrawTextUtf8(hdc, x0 + 22, yL,      "Файлы сплайнов (*.txt) не найдены.", g_app.fnt9B, Col::TEXT);
         DrawTextUtf8(hdc, x0 + 22, yL + 22, "1. Создай папку splines рядом с statsEdps.exe и скопируй туда", g_app.fnt8, Col::DIM);
@@ -1261,10 +1335,16 @@ static void PaintTabFormulas(HDC hdc, int x0, int y0, int W, int H) {
         if (simCur.tFlying > 0.01f) {
             kvRow(yL, "Ходовой круг (flying):", fmtTime(simCur.tFlying), Col::TEXT); yL += 18;
         }
-        char kBuf[96];
-        std::snprintf(kBuf, sizeof(kBuf), "k_track = %.2f   |   k_car = %.2f (Ratio %.3f)", simCur.kTrack, simCur.kCar, simCur.ratio);
-        DrawTextUtf8(hdc, x0 + 22, yL + 2, kBuf, g_app.fnt8, Col::DIM);
-        yL += 26;
+        char kBuf[160];
+        if (hasRB) {
+            std::snprintf(kBuf, sizeof(kBuf), "k_track = %.2f  |  k_car = %.2f (Ratio %.3f; V: %.3f..%.3f%s)",
+                          simCur.kTrack, simCur.kCar, simCur.ratio, rVMin, rVMax, isCcx ? ", CCX -15" : "");
+        } else {
+            std::snprintf(kBuf, sizeof(kBuf), "k_track = %.2f  |  k_car = %.2f (Ratio %.3f%s)",
+                          simCur.kTrack, simCur.kCar, simCur.ratio, isCcx ? ", CCX -15" : "");
+        }
+        DrawClippedUtf8(hdc, x0 + 22, yL + 2, midX - 12, yL + 20, kBuf, g_app.fnt8, Col::DIM);
+        yL += 24;
 
         // Блок предпросмотра не установленной детали
         DrawLine(hdc, x0 + 18, yL, midX - 11, yL, Col::GRID);
@@ -1328,7 +1408,7 @@ static void PaintTabFormulas(HDC hdc, int x0, int y0, int W, int H) {
     invRow("P5 (прод. сцепление):",  has ? c[4] : 0.0f, isPrev ? p[4] : 0.0f, "%.4f", "");
     invRow("P6 (прижим / масса):",   has ? c[5] : 0.0f, isPrev ? p[5] : 0.0f, "%.6f", "");
     invRow("P7 (драг / масса):",     has ? c[6] : 0.0f, isPrev ? p[6] : 0.0f, "%.6f", "");
-    invRow("Рейтинг авто (V):",      has ? c[mm.vIdx] : 0.0f, isPrev ? p[mm.vIdx] : 0.0f, "%.1f", "");
+    invRow("Рейтинг авто (V):",      has ? c[mm.vIdx] : 0.0f, isPrev ? p[mm.vIdx] : 0.0f, "%.4f", "");
     invRow("TORQUE_BOOST (NOS):",    boostCur, boostPrev, "%.3f", "");
     invRow("Расч. V_top (P3/P7):",   vTopCur, vTopPrev, "%.1f", " км/ч");
 
@@ -1765,7 +1845,28 @@ static void HandleButtonClick(int id) {
                 g_app.selectedSplineIdx = (id == BTN_SPLINE_NEXT)
                     ? ((g_app.selectedSplineIdx + 1) % nTr)
                     : ((g_app.selectedSplineIdx - 1 + nTr) % nTr);
+                g_app.syncSplineParams();
             }
+            break;
+        }
+        case BTN_SPLINE_LAPS_DEC: {
+            g_app.commitLapsEdit();
+            g_app.calcLaps = std::max(1, g_app.calcLaps - 1);
+            break;
+        }
+        case BTN_SPLINE_LAPS_INC: {
+            g_app.commitLapsEdit();
+            g_app.calcLaps = std::min(99, g_app.calcLaps + 1);
+            break;
+        }
+        case BTN_SPLINE_LAPS_EDIT: {
+            g_app.editingLaps = true;
+            g_app.lapsEditBuf.clear();
+            break;
+        }
+        case BTN_SPLINE_TA_TOGGLE: {
+            g_app.commitLapsEdit();
+            g_app.calcTimeAttack = !g_app.calcTimeAttack;
             break;
         }
         case BTN_SPLINE_DIR: {
@@ -1781,6 +1882,7 @@ static void HandleButtonClick(int id) {
                     int loaded = g_app.dbs.splineDB.loadFromDir(g_app.dbs.splinesDir);
                     g_app.dbs.saveConfig();
                     g_app.selectedSplineIdx = 0;
+                    g_app.syncSplineParams();
                     g_app.flashOk = (loaded > 0);
                     g_app.flashMsg = (loaded > 0)
                         ? ("✓ Загружено трасс из сплайнов: " + std::to_string(loaded))
@@ -1902,10 +2004,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (!isRight) {
                 for (const auto& b : g_app.buttons) {
                     if (PtInRect(&b.rc, pt)) {
+                        if (g_app.editingLaps && b.id != BTN_SPLINE_LAPS_EDIT) {
+                            g_app.commitLapsEdit();
+                        }
                         HandleButtonClick(b.id);
                         return 0;
                     }
                 }
+            }
+            if (g_app.editingLaps) {
+                g_app.commitLapsEdit();
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
 
             // Tab 1 sliders & Autosculpt zone tiles
@@ -2079,6 +2188,52 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             EndPaint(hwnd, &ps);
             return 0;
+        }
+
+        case WM_CHAR: {
+            if (g_app.editingLaps && g_app.activeTab == 3) {
+                wchar_t ch = static_cast<wchar_t>(wParam);
+                if (ch >= L'0' && ch <= L'9') {
+                    if (g_app.lapsEditBuf.size() < 2) {
+                        g_app.lapsEditBuf.push_back(static_cast<char>(ch));
+                        int v = std::atoi(g_app.lapsEditBuf.c_str());
+                        if (v > 0) g_app.calcLaps = std::max(1, std::min(99, v));
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                } else if (ch == L'\b') {
+                    if (!g_app.lapsEditBuf.empty()) {
+                        g_app.lapsEditBuf.pop_back();
+                        int v = g_app.lapsEditBuf.empty() ? 0 : std::atoi(g_app.lapsEditBuf.c_str());
+                        if (v > 0) g_app.calcLaps = std::max(1, std::min(99, v));
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                } else if (ch == L'\r') {
+                    g_app.commitLapsEdit();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (ch == 27) { // ESC
+                    g_app.editingLaps = false;
+                    g_app.lapsEditBuf.clear();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+            break;
+        }
+
+        case WM_KEYDOWN: {
+            if (g_app.editingLaps && g_app.activeTab == 3) {
+                if (wParam == VK_RETURN) {
+                    g_app.commitLapsEdit();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                } else if (wParam == VK_ESCAPE) {
+                    g_app.editingLaps = false;
+                    g_app.lapsEditBuf.clear();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            break;
         }
 
         case WM_DESTROY:

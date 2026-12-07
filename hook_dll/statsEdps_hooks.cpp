@@ -56,6 +56,7 @@ static volatile uint32_t g_inSelfBuildBp    = 0;
 alignas(16) static uint8_t g_synthBpBuf[0x2800]   = {};
 alignas(16) static uint8_t g_previewBpBuf[0x2800] = {};
 static volatile uint32_t g_inPreviewDynoRecalc = 0;
+static volatile uint32_t g_inRatingBoundsCalc  = 0;
 static float             g_previewDynoVals[21] = {};
 static volatile uint32_t g_previewDynoSeq      = 0;
 
@@ -72,7 +73,8 @@ struct MainThreadJob {
         JOB_INSTALL_PART_AND_RECALC = 4,
         JOB_SET_AUTOSCULPT_AND_RECALC = 5,
         JOB_BUILD_CAREER_BP_AND_RECALC = 6,
-        JOB_PREVIEW_PART_DYNO = 7
+        JOB_PREVIEW_PART_DYNO = 7,
+        JOB_CALC_RATING_BOUNDS = 8
     };
     struct SliderWriteOp {
         uint32_t hash = 0;
@@ -125,6 +127,8 @@ struct MainThreadJob {
     int           outBpApplied = 0;
     bool          outRearSynced = false;
     bool          outDynoOk = false;
+    float         outVMin = 0.0f;
+    float         outVMax = 1.0f;
     // For JOB_SET_AUTOSCULPT_AND_RECALC
     uint32_t      sculptSlot = 0;
     uint32_t      sculptZone = 0;
@@ -845,6 +849,11 @@ extern "C" void __cdecl OnGarageMain(HookRegs* r) {
         curNode = *reinterpret_cast<const uint32_t*>(curNode + 0x0C);
     }
 
+    if (g_inRatingBoundsCalc != 0) {
+        InterlockedExchange(&g_inGarageHook, 0);
+        return;
+    }
+
     if (g_inPreviewDynoRecalc != 0) {
         std::memcpy(g_previewDynoVals, st.cur, sizeof(g_previewDynoVals));
         g_previewDynoSeq = g_previewDynoSeq + 1;
@@ -1216,6 +1225,11 @@ struct WorkerState {
     uint8_t  previewSlotRow = 0;
     uint8_t  previewTargetIdx = 0;
     float    previewVals[21] = {};
+    bool     hasRatingBounds  = false;
+    float    ratingVMin       = 0.0f;
+    float    ratingVMax       = 1.0f;
+    uint32_t ratingBoundsPveh = 0;
+    uint32_t ratingBoundsMode = 0xFFFFFFFFu;
 
     std::unordered_map<std::string, std::unordered_map<uint32_t, SliderBound>> boundsCacheByKey;
     std::unordered_map<uint32_t, SliderBound> curBounds;
@@ -1916,6 +1930,43 @@ static bool SafeRunDynoRecalcLeaf(uint32_t bpAddr, uint32_t pvehArg, uint32_t mo
 #endif
 }
 
+// Вызывает движковую 0x0072F200 (как внутри nfs.exe+289860) и читает (V_min, V_max) для (pvehArg, mode)
+static bool SafeCalcRatingBounds(uint32_t pvehArg, uint32_t mode, float& outVMin, float& outVMax) {
+    if (!g_callThis0 || !g_callThis2 || pvehArg == 0) return false;
+#if defined(_MSC_VER)
+    __try {
+#endif
+        alignas(16) uint8_t attribInst[0x40] = {};
+        alignas(16) uint8_t ratingBuf[0x800] = {};
+        uint32_t modeVal = (mode <= 3u) ? mode : 0u;
+
+        g_inRatingBoundsCalc = 1;
+        bool ok = false;
+        g_callThis2(g_nfsBase + 0x2380u, attribInst, pvehArg, 0u);
+        if (*reinterpret_cast<uint32_t*>(attribInst) != 0) {
+            // 0x0072F200 = g_nfsBase + 0x32F200: __thiscall(this=ratingBuf, &attribInst, &modeVal)
+            g_callThis2(g_nfsBase + 0x32F200u, ratingBuf,
+                        reinterpret_cast<uint32_t>(attribInst),
+                        reinterpret_cast<uint32_t>(&modeVal));
+            float vmin = *reinterpret_cast<const float*>(ratingBuf + 0x238u + modeVal * 4u);
+            float vmax = *reinterpret_cast<const float*>(ratingBuf + 0x3B4u + modeVal * 4u);
+            if (vmin == vmin && vmax == vmax && vmin >= -10.0f && vmin <= 10.0f && vmax >= -10.0f && vmax <= 10.0f) {
+                outVMin = (vmin < 0.0f) ? 0.0f : ((vmin > 1.0f) ? 1.0f : vmin);
+                outVMax = (vmax < 0.0f) ? 0.0f : ((vmax > 1.0f) ? 1.0f : vmax);
+                ok = true;
+            }
+            g_callThis0(g_nfsBase + 0x1301F0u, attribInst);
+        }
+        g_inRatingBoundsCalc = 0;
+        return ok;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_inRatingBoundsCalc = 0;
+        return false;
+    }
+#endif
+}
+
 static void ExecuteMainThreadJob() {
     if (g_mtJob.type == MainThreadJob::JOB_FIND_PACKED16) {
         g_mtJob.found = false;
@@ -2209,6 +2260,11 @@ static void ExecuteMainThreadJob() {
         g_inPreviewDynoRecalc = 1;
         g_mtJob.outDynoOk = runDynoRecalcNow(prevBp, g_mtJob.pvehArg, g_mtJob.mode);
         g_inPreviewDynoRecalc = 0;
+        return;
+    }
+
+    if (g_mtJob.type == MainThreadJob::JOB_CALC_RATING_BOUNDS) {
+        g_mtJob.outDynoOk = SafeCalcRatingBounds(g_mtJob.pvehArg, g_mtJob.mode, g_mtJob.outVMin, g_mtJob.outVMax);
         return;
     }
 }
@@ -3481,6 +3537,31 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
                 if (ct != 0) g_ws.pvehArgByCtHash[ct] = g_lastPvehArg;
             }
         }
+        if (haveSnap) {
+            uint32_t curPveh = 0;
+            if (IsValidBlueprint(g_ws.activeBpAddr)) {
+                uint32_t ct = SafeReadU32(g_ws.activeBpAddr);
+                auto itP = g_ws.pvehArgByCtHash.find(ct);
+                if (itP != g_ws.pvehArgByCtHash.end() && itP->second != 0) curPveh = itP->second;
+            }
+            if (curPveh == 0) curPveh = g_lastPvehArg;
+            uint32_t curMode = (localSnap.carMode <= 3u) ? localSnap.carMode : 0u;
+            if (curPveh != 0 && (curPveh != g_ws.ratingBoundsPveh || curMode != g_ws.ratingBoundsMode)) {
+                g_ws.ratingBoundsPveh = curPveh;
+                g_ws.ratingBoundsMode = curMode;
+                g_mtJob = MainThreadJob{};
+                g_mtJob.type    = MainThreadJob::JOB_CALC_RATING_BOUNDS;
+                g_mtJob.pvehArg = curPveh;
+                g_mtJob.mode    = curMode;
+                if (RunMainThreadJob(800) && g_mtJob.outDynoOk) {
+                    g_ws.hasRatingBounds = true;
+                    g_ws.ratingVMin      = g_mtJob.outVMin;
+                    g_ws.ratingVMax      = g_mtJob.outVMax;
+                } else {
+                    g_ws.hasRatingBounds = false;
+                }
+            }
+        }
 
         std::string baseHash, varHash, chainStr;
         if (haveSnap) {
@@ -4032,6 +4113,9 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         if (g_ws.previewActive) {
             std::memcpy(g_shm->previewVals, g_ws.previewVals, sizeof(g_shm->previewVals));
         }
+        g_shm->hasRatingBounds = g_ws.hasRatingBounds ? 1u : 0u;
+        g_shm->ratingVMin      = g_ws.ratingVMin;
+        g_shm->ratingVMax      = g_ws.ratingVMax;
         std::atomic_thread_fence(std::memory_order_release);
         g_shm->fastSeq = g_shm->fastSeq + 1;
         if (g_hDataEvent) SetEvent(g_hDataEvent);

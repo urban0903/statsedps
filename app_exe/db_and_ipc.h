@@ -94,13 +94,22 @@ struct SplineSimResult {
     float ratio    = 0.0f;
     float tRec     = 0.0f;
     float vTopKmh  = 0.0f;
+    float effDistKm = 0.0f;
 };
 
 struct SplineTrackEntry {
     std::string fileName;
     std::string trackName;
-    int   raceMode    = 6;      // 6=Grip, 12=TimeAttack, 3=Speed, 16=Drag
+    std::string category;       // GRIP / SPEED / DRAG / DRIFT (v4.1)
+    std::string locationRu;
+    std::string locationEn;
+    std::string configRu;
+    std::string configEn;
+    std::string displayName;    // Название из config_ru/en (+ location_ru/en)
+    int   raceMode    = 6;      // 6=Grip, 12=TimeAttack, 3/0=Speed, 16=Drag
     int   laps        = 1;
+    bool  isLoop      = false;
+    int   lapSplitIdx = 0;
     float distEngineM = 0.0f;
     float dbKTrack    = 0.0f;
     float dbKCar      = -100.0f;
@@ -109,14 +118,22 @@ struct SplineTrackEntry {
     std::vector<float> ds;      // N-1 segment lengths (3D)
     std::vector<float> kappa;   // N local curvatures (2D rx,rz)
 
-    const char* modeLabel() const {
+    bool isGripLike() const {
+        if (category == "GRIP") return true;
+        if (category == "SPEED" || category == "DRAG" || category == "DRIFT") return false;
+        return (raceMode == 6 || raceMode == 12);
+    }
+
+    const char* modeLabel(bool overrideTA = false) const {
+        if (overrideTA) return "Time Attack";
+        if (category == "SPEED" || raceMode == 3 || raceMode == 0) return "Speed";
+        if (category == "DRAG"  || raceMode == 16) return "Drag";
         if (raceMode == 12) return "Time Attack";
-        if (raceMode == 3)  return "Speed";
-        if (raceMode == 16) return "Drag";
         return "Grip";
     }
 
-    SplineSimResult simulate(const float vals[21], uint32_t carMode) const {
+    SplineSimResult simulate(const float vals[21], uint32_t carMode, int overrideLaps = 0, int overrideMode = -1,
+                             bool hasBounds = false, float vMin = 0.0f, float vMax = 1.0f, bool isCcxOverride = false) const {
         SplineSimResult res;
         size_t nAll = kappa.size();
         if (nAll < 4 || ds.size() < nAll - 1) return res;
@@ -172,7 +189,10 @@ struct SplineTrackEntry {
             if (vp < v[i - 1]) v[i - 1] = vp;
         }
 
-        size_t nLap = hasTwoLaps ? (nAll / 2) : nAll;
+        size_t nLap = hasTwoLaps
+            ? ((lapSplitIdx > 10 && static_cast<size_t>(lapSplitIdx) < nAll - 2)
+                ? static_cast<size_t>(lapSplitIdx) : (nAll / 2))
+            : nAll;
         float t1 = 0.0f;
         for (size_t i = 0; i + 1 < nLap; ++i) {
             t1 += (2.0f * ds[i]) / std::max(v[i] + v[i + 1], 0.5f);
@@ -184,35 +204,52 @@ struct SplineTrackEntry {
             }
         }
 
-        res.tLap1   = t1;
-        res.tFlying = hasTwoLaps ? t2 : 0.0f;
-        if (raceMode == 12 && hasTwoLaps) {
+        int effLaps = (overrideLaps > 0) ? overrideLaps : std::max(1, laps);
+        int effMode = (overrideMode >= 0) ? overrideMode : raceMode;
+        float oneLapDistM = (laps > 0) ? (distEngineM / static_cast<float>(laps)) : distEngineM;
+        float effDistM = isGripLike() ? (oneLapDistM * static_cast<float>(effLaps)) : distEngineM;
+
+        res.tLap1     = t1;
+        res.tFlying   = hasTwoLaps ? t2 : 0.0f;
+        res.effDistKm = effDistM / 1000.0f;
+
+        if (effMode == 12 && hasTwoLaps) {
             res.tBase = t2;
-        } else if (raceMode == 3 || raceMode == 16 || !hasTwoLaps) {
+        } else if (effMode == 3 || effMode == 16 || !hasTwoLaps) {
             res.tBase = t1;
         } else {
-            res.tBase = t1 + static_cast<float>(std::max(1, laps) - 1) * t2;
+            res.tBase = t1 + static_cast<float>(std::max(1, effLaps) - 1) * t2;
         }
 
-        if (dbKTrack > 0.001f) {
+        if (dbKTrack > 0.001f && effLaps == laps && effMode == raceMode) {
             res.kTrack = dbKTrack;
-        } else if (raceMode == 16) {
+        } else if (effMode == 16) {
             res.kTrack = 2.0f;
         } else {
-            float baseK = 25.0f + 4.0f * (distEngineM / 1000.0f);
-            res.kTrack = (raceMode == 12 && laps > 0) ? (baseK / static_cast<float>(laps)) : baseK;
+            float baseK = 25.0f + 4.0f * (effDistM / 1000.0f);
+            res.kTrack = (effMode == 12 && effLaps > 0) ? (baseK / static_cast<float>(effLaps)) : baseK;
         }
 
-        // Рейтинг авто V (индекс зависит от режима: Grip=7, Drift=8, Drag=9, Speed=10)
+        // Формула (13): Ratio из (V_min, V_current, V_max) от nfs.exe+289860 (0x0072F200)
         int vIdx = (carMode == 1) ? 8 : ((carMode == 2) ? 9 : ((carMode == 3) ? 10 : 7));
         float V = vals[vIdx];
-        // Нормировка Ratio [0..1] (0..1000 по шкале рейтинга ProStreet)
-        res.ratio = std::max(0.0f, std::min(1.0f, V / 1000.0f));
-        if (raceMode == 6 || raceMode == 12 || carMode == 0) {
-            res.kCar = -80.0f - 20.0f * res.ratio;
+        if (hasBounds) {
+            float vCur = std::max(0.0f, std::min(1.0f, V));
+            if (std::fabs(vMax - vMin) < 1e-6f) {
+                res.ratio = 1.0f;
+            } else {
+                float vClamped = std::max(vMin, std::min(vMax, vCur));
+                res.ratio = (vClamped - vMin) / (vMax - vMin);
+            }
         } else {
-            res.kCar = (dbKCar < -1.0f) ? dbKCar : (-80.0f - 20.0f * res.ratio);
+            float normV = (V > 1.5f) ? (V / 1000.0f) : V;
+            res.ratio = std::max(0.0f, std::min(1.0f, normV));
         }
+        // Формула (14): k_car = -80 - 20 * Ratio + Offset + Shift
+        // Offset = -5 для Time Attack (TimeAttack_GlobalShift), Shift = -15 для dlcbp_ccx (0xB549BBCC)
+        float offset   = (effMode == 12) ? -5.0f : 0.0f;
+        float ccxShift = isCcxOverride ? -15.0f : 0.0f;
+        res.kCar = -80.0f - 20.0f * res.ratio + offset + ccxShift;
         res.tRec  = res.tBase - (res.kTrack * res.kCar) / 100.0f;
         res.valid = true;
         return res;
@@ -243,6 +280,13 @@ struct SplineDatabase {
                     std::string k = line.substr(0, eq);
                     std::string v = line.substr(eq + 1);
                     if (k == "track_name")         out.trackName   = v;
+                    else if (k == "category")      out.category    = v;
+                    else if (k == "location_ru")   out.locationRu  = v;
+                    else if (k == "location_en")   out.locationEn  = v;
+                    else if (k == "config_ru")     out.configRu    = v;
+                    else if (k == "config_en")     out.configEn    = v;
+                    else if (k == "is_loop")       out.isLoop      = (std::atoi(v.c_str()) != 0);
+                    else if (k == "lap_split_idx") out.lapSplitIdx = std::atoi(v.c_str());
                     else if (k == "race_mode")     out.raceMode    = std::atoi(v.c_str());
                     else if (k == "laps")          out.laps        = std::max(1, std::atoi(v.c_str()));
                     else if (k == "dist_engine_m") out.distEngineM = static_cast<float>(std::atof(v.c_str()));
@@ -271,7 +315,20 @@ struct SplineDatabase {
         size_t n = rx.size();
         if (n < 10) return false;
 
-        out.hasTwoLaps = (out.dbFlying > 0.05f);
+        const std::string& cfg = !out.configRu.empty() ? out.configRu : out.configEn;
+        const std::string& loc = !out.locationRu.empty() ? out.locationRu : out.locationEn;
+        if (!cfg.empty()) {
+            if (!loc.empty() && cfg.find(loc) == std::string::npos) {
+                out.displayName = cfg + " (" + loc + ")";
+            } else {
+                out.displayName = cfg;
+            }
+        } else if (!loc.empty()) {
+            out.displayName = loc;
+        } else {
+            out.displayName = out.trackName;
+        }
+        out.hasTwoLaps = (out.dbFlying > 0.05f) || out.isLoop;
         out.ds.resize(n - 1);
         float sumD = 0.0f;
         for (size_t i = 0; i + 1 < n; ++i) {
