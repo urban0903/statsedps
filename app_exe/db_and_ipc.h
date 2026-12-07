@@ -318,7 +318,7 @@ struct SplineTrackEntry {
 
         // Формула (13): Ratio из (V_min, V_current, V_max) от nfs.exe+289860
         // V_current: Grip=+0x150 (vals[8]), Drift=+0x154 (vals[9]), Drag=+0x158 (vals[10]), Speed=+0x160 (overrideVCur)
-        int vIdx = (carMode == 1) ? 9 : ((carMode == 2) ? 10 : ((carMode == 3) ? 11 : 8));
+        int vIdx = (carMode == 1) ? 8 : ((carMode == 2) ? 9 : ((carMode == 3) ? 10 : 7));
         float V = (overrideVCur >= 0.0f) ? overrideVCur : vals[vIdx];
         if (hasBounds) {
             float vCurClamped = std::max(0.0f, std::min(1.0f, V));

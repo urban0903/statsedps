@@ -129,6 +129,7 @@ struct MainThreadJob {
     bool          outDynoOk = false;
     float         outVMin = 0.0f;
     float         outVMax = 1.0f;
+    float         outVCur = -1.0f;
     // For JOB_SET_AUTOSCULPT_AND_RECALC
     uint32_t      sculptSlot = 0;
     uint32_t      sculptZone = 0;
@@ -816,12 +817,7 @@ extern "C" void __cdecl OnGarageMain(HookRegs* r) {
     st.cur[9]  = *reinterpret_cast<const float*>(ratingPtr + 0x154);
     st.cur[10] = *reinterpret_cast<const float*>(ratingPtr + 0x158);
     st.cur[11] = *reinterpret_cast<const float*>(ratingPtr + 0x15C);
-    {
-        // Точный V_current из 0x00689860(1): [ratingPtr + 0xC0 + esi*4]
-        static constexpr uint32_t kEsiByModeSnap[4] = { 0x24u, 0x25u, 0x26u, 0x28u };
-        uint32_t mSnap = (st.carMode <= 3u) ? st.carMode : 0u;
-        st.ratingVCur = *reinterpret_cast<const float*>(ratingPtr + 0xC0u + kEsiByModeSnap[mSnap] * 4u);
-    }
+    st.ratingVCur = -1.0f; // Вычисляется через движковую 0x00715190 в SafeCalcRatingBounds
 
     st.cur[12] = *reinterpret_cast<const float*>(ratingPtr + 0x88);
     st.cur[13] = *reinterpret_cast<const float*>(ratingPtr + 0x80);
@@ -1236,9 +1232,11 @@ struct WorkerState {
     bool     hasRatingBounds  = false;
     float    ratingVMin       = 0.0f;
     float    ratingVMax       = 1.0f;
-    float    ratingVCur       = 0.0f;
+    float    ratingVCur       = -1.0f;
     uint32_t ratingBoundsPveh = 0;
+    uint32_t ratingBoundsBp   = 0;
     uint32_t ratingBoundsMode = 0xFFFFFFFFu;
+    uint32_t ratingBoundsSig  = 0;
 
     std::unordered_map<std::string, std::unordered_map<uint32_t, SliderBound>> boundsCacheByKey;
     std::unordered_map<uint32_t, SliderBound> curBounds;
@@ -1939,21 +1937,23 @@ static bool SafeRunDynoRecalcLeaf(uint32_t bpAddr, uint32_t pvehArg, uint32_t mo
 #endif
 }
 
-// Вызывает движковую 0x0072F200 (как внутри nfs.exe+289860) и читает (V_min, V_max) для (pvehArg, mode)
-static bool SafeCalcRatingBounds(uint32_t pvehArg, uint32_t mode, float& outVMin, float& outVMax) {
-    if (!g_callThis0 || !g_callThis2 || pvehArg == 0) return false;
+// Вызывает движковые 0x0072F200 (V_min, V_max) и 0x0078EB80 + 0x00715190 (точный V_cur) как внутри nfs.exe+289860
+static bool SafeCalcRatingBounds(uint32_t bpAddr, uint32_t pvehArg, uint32_t mode,
+                                 float& outVMin, float& outVMax, float& outVCur) {
+    if (!g_callThis0 || !g_callThis1 || !g_callThis2 || pvehArg == 0) return false;
 #if defined(_MSC_VER)
     __try {
 #endif
         alignas(16) uint8_t attribInst[0x40] = {};
         alignas(16) uint8_t ratingBuf[0x800] = {};
         uint32_t modeVal = (mode <= 3u) ? mode : 0u;
+        outVCur = -1.0f;
 
         g_inRatingBoundsCalc = 1;
         bool ok = false;
         g_callThis2(g_nfsBase + 0x2380u, attribInst, pvehArg, 0u);
         if (*reinterpret_cast<uint32_t*>(attribInst) != 0) {
-            // 0x0072F200 = g_nfsBase + 0x32F200: __thiscall(this=ratingBuf, &attribInst, &modeVal)
+            // 1. 0x0072F200 = g_nfsBase + 0x32F200: __thiscall(this=ratingBuf, &attribInst, &modeVal)
             g_callThis2(g_nfsBase + 0x32F200u, ratingBuf,
                         reinterpret_cast<uint32_t>(attribInst),
                         reinterpret_cast<uint32_t>(&modeVal));
@@ -1966,6 +1966,18 @@ static bool SafeCalcRatingBounds(uint32_t pvehArg, uint32_t mode, float& outVMin
                 outVMin = (vmin < 0.0f) ? 0.0f : ((vmin > 1.0f) ? 1.0f : vmin);
                 outVMax = (vmax < 0.0f) ? 0.0f : ((vmax > 1.0f) ? 1.0f : vmax);
                 ok = true;
+            }
+            // 2. Применяем все установленные детали/тюнинг (0x0078EB80) и вызываем 0x00715190 (как в 0x00718D30 -> 0x00689860(1))
+            if (ok && IsValidBlueprint(bpAddr)) {
+                uint32_t okB = g_callThis2(g_nfsBase + 0x38EB80u, reinterpret_cast<void*>(bpAddr),
+                                           reinterpret_cast<uint32_t>(attribInst), 1u);
+                if ((okB & 0xFFu) != 0) {
+                    g_callThis1(g_nfsBase + 0x315190u, ratingBuf, reinterpret_cast<uint32_t>(attribInst));
+                    float vcur = *reinterpret_cast<const float*>(ratingBuf + 0x0C0u + esiIdx * 4u);
+                    if (vcur == vcur && vcur >= -10.0f && vcur <= 10.0f) {
+                        outVCur = (vcur < 0.0f) ? 0.0f : ((vcur > 1.0f) ? 1.0f : vcur);
+                    }
+                }
             }
             g_callThis0(g_nfsBase + 0x1301F0u, attribInst);
         }
@@ -2276,7 +2288,7 @@ static void ExecuteMainThreadJob() {
     }
 
     if (g_mtJob.type == MainThreadJob::JOB_CALC_RATING_BOUNDS) {
-        g_mtJob.outDynoOk = SafeCalcRatingBounds(g_mtJob.pvehArg, g_mtJob.mode, g_mtJob.outVMin, g_mtJob.outVMax);
+        g_mtJob.outDynoOk = SafeCalcRatingBounds(g_mtJob.bpAddr, g_mtJob.pvehArg, g_mtJob.mode, g_mtJob.outVMin, g_mtJob.outVMax, g_mtJob.outVCur);
         return;
     }
 }
@@ -3550,28 +3562,41 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             }
         }
         if (haveSnap) {
-            g_ws.ratingVCur = localSnap.ratingVCur;
             uint32_t curPveh = 0;
-            if (IsValidBlueprint(g_ws.activeBpAddr)) {
-                uint32_t ct = SafeReadU32(g_ws.activeBpAddr);
+            uint32_t curBp   = IsValidBlueprint(g_ws.activeBpAddr) ? g_ws.activeBpAddr : 0u;
+            if (curBp != 0) {
+                uint32_t ct = SafeReadU32(curBp);
                 auto itP = g_ws.pvehArgByCtHash.find(ct);
                 if (itP != g_ws.pvehArgByCtHash.end() && itP->second != 0) curPveh = itP->second;
             }
             if (curPveh == 0) curPveh = g_lastPvehArg;
             uint32_t curMode = (localSnap.carMode <= 3u) ? localSnap.carMode : 0u;
-            if (curPveh != 0 && (curPveh != g_ws.ratingBoundsPveh || curMode != g_ws.ratingBoundsMode)) {
+            // Сигнатура текущих характеристик авто (чтобы пересчитывать V_cur при смене деталей/тюнинга)
+            uint32_t b2 = 0, b3 = 0, b4 = 0, b7 = 0;
+            std::memcpy(&b2, &localSnap.cur[2], 4);
+            std::memcpy(&b3, &localSnap.cur[3], 4);
+            std::memcpy(&b4, &localSnap.cur[4], 4);
+            std::memcpy(&b7, &localSnap.cur[7], 4);
+            uint32_t curSig = (b2 ^ (b3 * 16777619u)) ^ (b4 * 2166136261u) ^ b7;
+            if (curPveh != 0 && (curPveh != g_ws.ratingBoundsPveh || curBp != g_ws.ratingBoundsBp ||
+                                 curMode != g_ws.ratingBoundsMode || curSig != g_ws.ratingBoundsSig)) {
                 g_ws.ratingBoundsPveh = curPveh;
+                g_ws.ratingBoundsBp   = curBp;
                 g_ws.ratingBoundsMode = curMode;
+                g_ws.ratingBoundsSig  = curSig;
                 g_mtJob = MainThreadJob{};
                 g_mtJob.type    = MainThreadJob::JOB_CALC_RATING_BOUNDS;
+                g_mtJob.bpAddr  = curBp;
                 g_mtJob.pvehArg = curPveh;
                 g_mtJob.mode    = curMode;
                 if (RunMainThreadJob(800) && g_mtJob.outDynoOk) {
                     g_ws.hasRatingBounds = true;
                     g_ws.ratingVMin      = g_mtJob.outVMin;
                     g_ws.ratingVMax      = g_mtJob.outVMax;
+                    g_ws.ratingVCur      = g_mtJob.outVCur;
                 } else {
                     g_ws.hasRatingBounds = false;
+                    g_ws.ratingVCur      = -1.0f;
                 }
             }
         }
