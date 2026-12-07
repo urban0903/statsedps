@@ -16,7 +16,7 @@
 #include "../common/shared_ipc.h"
 #include "../common/brand_db.h"
 
-static_assert(sizeof(void*) == 4, "statsEdps_hooks.dll MUST be compiled as 32-bit x86 (Win32)!");
+static_assert(sizeof(void*) == 4, "statsEdps.asi MUST be compiled as 32-bit x86 (Win32)!");
 
 // ============================================================================
 // Global State & Hook Storage
@@ -25,6 +25,7 @@ static HMODULE  g_hSelf        = nullptr;
 static uint32_t g_nfsBase      = 0x00400000u;
 static HANDLE   g_hMap         = nullptr;
 static HANDLE   g_hCmdEvent    = nullptr;
+static HANDLE   g_hAckEvent    = nullptr;
 static ShmSharedState* g_shm   = nullptr;
 static HANDLE   g_hWorker      = nullptr;
 static std::atomic<bool> g_stopWorker{false};
@@ -54,7 +55,22 @@ static volatile uint32_t g_lastPvehArg   = 0;
 static volatile uint32_t g_lastPvehArgBp = 0;
 
 struct MainThreadJob {
-    enum Type { JOB_NONE = 0, JOB_RECALC_DYNO = 1, JOB_FIND_PACKED16 = 2 };
+    enum Type {
+        JOB_NONE = 0,
+        JOB_RECALC_DYNO = 1,
+        JOB_FIND_PACKED16 = 2,
+        JOB_WRITE_SLIDERS_AND_RECALC = 3
+    };
+    struct SliderWriteOp {
+        uint32_t hash = 0;
+        uint32_t bpIdx = 0;
+        float    newVal = 0.0f;
+        uint32_t mapNodePtr = 0;
+    };
+    static constexpr int MAX_BATCH_SLIDERS = NUM_SLIDERS;
+    static constexpr int MAX_BATCH_BPS     = 16;
+    static constexpr int MAX_BATCH_CRS     = 16;
+
     Type     type = JOB_NONE;
     uint32_t bpAddr = 0;
     uint32_t pvehArg = 0;
@@ -68,6 +84,16 @@ struct MainThreadJob {
     bool     found = false;
     uint16_t outPacked = 0xFFFFu;
     uint32_t outDbPart[4] = {};
+    // For JOB_WRITE_SLIDERS_AND_RECALC (atomic main-thread commit + live Dyno recalc)
+    int           sliderOpCount = 0;
+    SliderWriteOp sliderOps[MAX_BATCH_SLIDERS] = {};
+    int           bpTargetCount = 0;
+    uint32_t      bpTargets[MAX_BATCH_BPS] = {};
+    int           crTargetCount = 0;
+    uint32_t      crTargets[MAX_BATCH_CRS] = {};
+    bool          updateUiWidgets = false;
+    bool          doDynoRecalc = false;
+    int           outWrittenCount = 0;
 };
 static MainThreadJob g_mtJob;
 
@@ -115,8 +141,67 @@ struct UiWidgetEntry {
 static constexpr int UI_WIDGET_CAP = 32;
 static UiWidgetEntry g_uiWidgets[UI_WIDGET_CAP] = {};
 
-static volatile LONG     g_inGarageHook = 0;
-static volatile uint32_t g_hookSnapSeq  = 0;
+static SRWLOCK g_stateLock = SRWLOCK_INIT;
+static std::unordered_map<uint32_t, uint32_t> g_bpToCustRec;
+
+static void RecordBpCustRecLink(uint32_t custRec, uint32_t bp) {
+    if (custRec < 0x00010000u || custRec > 0x7FFF0000u ||
+        bp < 0x00010000u || bp > 0x7FFF0000u) return;
+    AcquireSRWLockExclusive(&g_stateLock);
+    g_bpToCustRec[bp] = custRec;
+    if (g_bpToCustRec.size() > 256) g_bpToCustRec.clear();
+    ReleaseSRWLockExclusive(&g_stateLock);
+}
+
+static uint32_t LookupCustRecForBp(uint32_t bp) {
+    if (bp < 0x00010000u || bp > 0x7FFF0000u) return 0;
+    uint32_t res = 0;
+    AcquireSRWLockShared(&g_stateLock);
+    auto it = g_bpToCustRec.find(bp);
+    if (it != g_bpToCustRec.end()) res = it->second;
+    ReleaseSRWLockShared(&g_stateLock);
+    return res;
+}
+
+// Consistent 4-tuple captured directly from garage thisObj = [EBP - 0x32C] at 0x00575F70
+struct GarageDirectCarState {
+    uint32_t bpPtr;
+    uint32_t pvehArg;
+    uint32_t carMode;
+    uint32_t ctHash;
+    uint32_t tick;
+};
+static std::atomic<uint32_t> g_garageDirectSeq{0};
+static GarageDirectCarState  g_garageDirect = {};
+
+static void PublishGarageDirect(uint32_t bpPtr, uint32_t pvehArg, uint32_t carMode, uint32_t ctHash) {
+    uint32_t s = g_garageDirectSeq.load(std::memory_order_relaxed);
+    g_garageDirectSeq.store(s + 1, std::memory_order_release);
+    g_garageDirect.bpPtr   = bpPtr;
+    g_garageDirect.pvehArg = pvehArg;
+    g_garageDirect.carMode = carMode;
+    g_garageDirect.ctHash  = ctHash;
+    g_garageDirect.tick    = GetTickCount();
+    g_garageDirectSeq.store(s + 2, std::memory_order_release);
+}
+
+static bool ReadGarageDirect(GarageDirectCarState& out, uint32_t& outSeq) {
+    for (int tries = 0; tries < 4; ++tries) {
+        uint32_t s1 = g_garageDirectSeq.load(std::memory_order_acquire);
+        if (s1 == 0 || (s1 & 1u) != 0) return false;
+        GarageDirectCarState tmp = g_garageDirect;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_garageDirectSeq.load(std::memory_order_acquire) == s1) {
+            out = tmp;
+            outSeq = s1;
+            return true;
+        }
+    }
+    return false;
+}
+
+static volatile LONG         g_inGarageHook = 0;
+static std::atomic<uint32_t> g_hookSnapSeq{0};
 struct HookGarageSnap {
     float    cur[21];
     uint32_t chainKeys[8];
@@ -150,11 +235,94 @@ static inline bool IsValidPtr(uint32_t p) { return p >= 0x00010000u && p <= 0x7F
 static inline bool IsStaticPtr(uint32_t p) { return p >= 0x00400000u && p <= 0x7FFF0000u; }
 static inline bool IsFiniteFloat(float v) { return std::isfinite(v) && std::fabs(v) < 1e7f; }
 
-static inline bool SafeRead(uint32_t addr, void* dst, size_t len) {
-    if (!IsValidPtr(addr) || len == 0) return false;
-    SIZE_T br = 0;
-    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), dst, len, &br) && br == len;
+#if defined(_MSC_VER)
+// Leaf SEH helpers (no C++ objects with destructors -> clean under /EHsc)
+static bool SehCopyRead(const void* src, void* dst, size_t len) {
+    __try {
+        std::memcpy(dst, src, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
+static bool SehCopyWrite(void* dst, const void* src, size_t len) {
+    __try {
+        std::memcpy(dst, src, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+static inline bool SafeRead(uint32_t addr, void* dst, size_t len) {
+    if (!IsValidPtr(addr) || len == 0 || addr + len < addr) return false;
+    return SehCopyRead(reinterpret_cast<const void*>(addr), dst, len);
+}
+static inline bool SafeWrite(uint32_t addr, const void* src, size_t len) {
+    if (!IsValidPtr(addr) || len == 0 || addr + len < addr) return false;
+    return SehCopyWrite(reinterpret_cast<void*>(addr), src, len);
+}
+#else
+// MinGW / GCC: fast thread-local VirtualQuery region cache for safe direct in-process memcpy
+struct MemRegionCacheEntry {
+    uint32_t base = 0;
+    uint32_t end  = 0;
+    uint32_t tick = 0;
+    bool     readable = false;
+    bool     writable = false;
+};
+static constexpr int MEM_CACHE_CAP = 64;
+static bool CheckInProcessRange(uint32_t addr, size_t len, bool needWrite) {
+    if (!IsValidPtr(addr) || len == 0 || addr + len < addr) return false;
+    uint32_t endAddr = addr + static_cast<uint32_t>(len);
+    thread_local MemRegionCacheEntry cache[MEM_CACHE_CAP];
+    thread_local int nextSlot = 0;
+    uint32_t now = GetTickCount();
+
+    uint32_t cur = addr;
+    while (cur < endAddr) {
+        bool hit = false;
+        for (int i = 0; i < MEM_CACHE_CAP; ++i) {
+            const auto& e = cache[i];
+            if (cur >= e.base && cur < e.end && (now - e.tick) < 500u) {
+                if (needWrite ? !e.writable : !e.readable) return false;
+                cur = e.end;
+                hit = true;
+                break;
+            }
+        }
+        if (hit) continue;
+
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi))) return false;
+        uint32_t rBase = reinterpret_cast<uint32_t>(mbi.BaseAddress);
+        uint32_t rEnd  = rBase + static_cast<uint32_t>(mbi.RegionSize);
+        if (rEnd <= rBase) return false;
+
+        bool guard = (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0;
+        bool committed = (mbi.State == MEM_COMMIT) && !guard;
+        bool isWritable = committed && ((mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0);
+        bool isReadable = isWritable || (committed && ((mbi.Protect & (PAGE_READONLY | PAGE_EXECUTE_READ)) != 0));
+
+        cache[nextSlot] = MemRegionCacheEntry{ rBase, rEnd, now, isReadable, isWritable };
+        nextSlot = (nextSlot + 1) & (MEM_CACHE_CAP - 1);
+
+        if (needWrite ? !isWritable : !isReadable) return false;
+        cur = rEnd;
+    }
+    return true;
+}
+static inline bool SafeRead(uint32_t addr, void* dst, size_t len) {
+    if (!CheckInProcessRange(addr, len, false)) return false;
+    std::memcpy(dst, reinterpret_cast<const void*>(addr), len);
+    return true;
+}
+static inline bool SafeWrite(uint32_t addr, const void* src, size_t len) {
+    if (!CheckInProcessRange(addr, len, true)) return false;
+    std::memcpy(reinterpret_cast<void*>(addr), src, len);
+    return true;
+}
+#endif
+
 static inline uint32_t SafeReadU32(uint32_t addr, uint32_t def = 0) {
     uint32_t v = def;
     return SafeRead(addr, &v, 4) ? v : def;
@@ -162,11 +330,6 @@ static inline uint32_t SafeReadU32(uint32_t addr, uint32_t def = 0) {
 static inline float SafeReadF32(uint32_t addr, float def = 0.0f) {
     float v = def;
     return SafeRead(addr, &v, 4) ? v : def;
-}
-static inline bool SafeWrite(uint32_t addr, const void* src, size_t len) {
-    if (!IsValidPtr(addr) || len == 0) return false;
-    SIZE_T bw = 0;
-    return WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<LPVOID>(addr), src, len, &bw) && bw == len;
 }
 static inline bool SafeWriteU32(uint32_t addr, uint32_t v) { return SafeWrite(addr, &v, 4); }
 static inline bool SafeWriteF32(uint32_t addr, float v) { return SafeWrite(addr, &v, 4); }
@@ -249,6 +412,7 @@ extern "C" void __cdecl OnUiSliderCtor(HookRegs* r) {
     uint32_t k0 = *reinterpret_cast<const uint32_t*>(edi - 0x10);
     if (k0 != SLIDER_CLASS_STD && k0 != SLIDER_CLASS_CAM) return;
     uint32_t k1 = *reinterpret_cast<const uint32_t*>(edi - 0x0C);
+    AcquireSRWLockExclusive(&g_stateLock);
     for (int i = 0; i < UI_WIDGET_CAP; ++i) {
         if (g_uiWidgets[i].hash == k1 || g_uiWidgets[i].hash == 0) {
             g_uiWidgets[i].hash = k1;
@@ -257,6 +421,7 @@ extern "C" void __cdecl OnUiSliderCtor(HookRegs* r) {
             break;
         }
     }
+    ReleaseSRWLockExclusive(&g_stateLock);
 }
 
 extern "C" void __cdecl OnRbTreeSlider(uint32_t mapPtr, uint32_t retAddr) {
@@ -309,6 +474,7 @@ extern "C" void __cdecl OnWriteToBlueprint(HookRegs* r) {
     uint32_t isBot = (g_inTuningUi == 1) ? 0u : g_monIsBot;
     PushBpRing(bp, custRec, isBot);
     if (isBot == 0) {
+        RecordBpCustRecLink(custRec, bp);
         g_directCustRec = custRec;
         g_directCustBp  = bp;
         g_directCustSeq = g_directCustSeq + 1;
@@ -323,17 +489,46 @@ extern "C" void __cdecl OnSyncFromBlueprint(HookRegs* r) {
     uint32_t isBot = (g_inTuningUi == 1) ? 0u : g_monIsBot;
     PushBpRing(bp, custRec, isBot);
     if (isBot == 0) {
+        RecordBpCustRecLink(custRec, bp);
         g_directCustRec = custRec;
         g_directCustBp  = bp;
         g_directCustSeq = g_directCustSeq + 1;
     }
 }
 
-// Hook at nfs.exe+175F70 (Garage) & nfs.exe+1A4BE1 (Tuning): capture exact arg1 passed to 00402380!
+// Hook at nfs.exe+175F70 (Garage) & nfs.exe+1A4BE1 (Tuning):
+// В Гараже (00575F70) [EBP - 0x32C] указывает на thisObj, где:
+//   [thisObj + 0x2C] = точный Blueprint* активной машины
+//   [thisObj + 0x34] = pvehArg (равен аргументу [ESP+0])
+//   [thisObj + 0x38] = carMode (0..3)
 extern "C" void __cdecl OnAttribInstCtor(HookRegs* r) {
     if (g_inSelfDynoRecalc != 0) return;
     uint32_t pvehArg = *reinterpret_cast<const uint32_t*>(r->esp_orig + 0x00);
-    if (pvehArg != 0) {
+    if (pvehArg == 0) return;
+
+    bool capturedDirect = false;
+    if (IsValidPtr(r->ebp) && r->ebp > 0x00010400u) {
+        uint32_t thisObj = SafeReadU32(r->ebp - 0x32Cu);
+        if (IsValidPtr(thisObj) && SafeReadU32(thisObj + 0x34u) == pvehArg) {
+            uint32_t bpPtr = SafeReadU32(thisObj + 0x2Cu);
+            uint32_t mode  = SafeReadU32(thisObj + 0x38u);
+            if (IsValidPtr(bpPtr) && mode <= 3u) {
+                uint32_t ctHash = SafeReadU32(bpPtr);
+                if (ctHash != 0) {
+                    PublishGarageDirect(bpPtr, pvehArg, mode, ctHash);
+                    g_lastPvehArg   = pvehArg;
+                    g_lastPvehArgBp = bpPtr;
+                    g_directBuildBp = bpPtr;
+                    g_directBuildSeq = g_directBuildSeq + 1;
+                    PushBpRing(bpPtr, 0u, 0u);
+                    if (g_hCmdEvent) SetEvent(g_hCmdEvent);
+                    capturedDirect = true;
+                }
+            }
+        }
+    }
+
+    if (!capturedDirect) {
         g_lastPvehArg = pvehArg;
         uint32_t bp = g_directBuildBp;
         if (IsValidPtr(bp)) g_lastPvehArgBp = bp;
@@ -347,6 +542,7 @@ extern "C" void __cdecl OnCareerBuildBp(HookRegs* r) {
     uint32_t bp     = *reinterpret_cast<const uint32_t*>(r->esp_orig + 0x08);
     if (!IsValidPtr(entry) || !IsValidPtr(bp) || bpSlot > 8u) return;
     uint32_t custRec = entry + 4u + bpSlot * 0x7B4u;
+    RecordBpCustRecLink(custRec, bp);
     PushBpRing(bp, custRec, 0u);
     g_directCustRec = custRec;
     g_directCustBp  = bp;
@@ -359,6 +555,15 @@ extern "C" void __cdecl OnGarageMain(HookRegs* r) {
     uint32_t retAddr   = *reinterpret_cast<const uint32_t*>(r->esp_orig + 0x08);
     uint32_t carPtr    = *reinterpret_cast<const uint32_t*>(r->esp_orig + 0x0C);
     uint32_t ratingPtr = r->edi;
+
+    // Отсекаем промежуточные вспомогательные вызовы 0072E890 (0072EAD8 / 0072EAE4 / 0055389F),
+    // чтобы они не перетирали реальный гаражный снимок (00575FEB) и не вызывали ложные переключения.
+    const uint32_t retOff = retAddr - g_nfsBase;
+    if (g_inSelfDynoRecalc == 0 &&
+        (retOff == 0x32EAD8u || retOff == 0x32EAE4u || retOff == 0x15389Fu)) {
+        InterlockedExchange(&g_inGarageHook, 0);
+        return;
+    }
 
     const uint32_t retGarage = g_nfsBase + (0x00575FEBu - 0x00400000u);
     const uint32_t retCarlot = g_nfsBase + (0x0072EE87u - 0x00400000u);
@@ -444,9 +649,10 @@ extern "C" void __cdecl OnGarageMain(HookRegs* r) {
         st.pvehCollPtr = pvehColl;
         st.retAddr     = retAddr;
 
-        g_hookSnapSeq = g_hookSnapSeq + 1;
+        uint32_t seq = g_hookSnapSeq.load(std::memory_order_relaxed);
+        g_hookSnapSeq.store(seq + 1, std::memory_order_release);
         std::memcpy(&g_pubSnap, &st, sizeof(st));
-        g_hookSnapSeq = g_hookSnapSeq + 1;
+        g_hookSnapSeq.store(seq + 2, std::memory_order_release);
         if (g_hCmdEvent) SetEvent(g_hCmdEvent);
     }
 
@@ -1214,8 +1420,8 @@ static int ScanHeapForBlueprints(bool force) {
                 uint32_t chunkAddr = regBase + chunkOff;
                 uint32_t toRead = std::min(65536u + 48u, regSize - chunkOff);
                 if (toRead < 0x30u) break;
-                SIZE_T br = 0;
-                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(chunkAddr), buf.data(), toRead, &br) || br < 0x30u) continue;
+                if (!SafeRead(chunkAddr, buf.data(), toRead)) continue;
+                size_t br = toRead;
                 size_t limit = (br > 0x24u) ? (br - 0x24u) : 0;
                 for (size_t off = 0; off < limit; off += 4) {
                     uint32_t w0 = *reinterpret_cast<const uint32_t*>(buf.data() + off);
@@ -1382,22 +1588,21 @@ static void ExecuteMainThreadJob() {
         return;
     }
 
-    if (g_mtJob.type == MainThreadJob::JOB_RECALC_DYNO) {
+    auto runDynoRecalcNow = [&](uint32_t bpAddr, uint32_t pvehArg, uint32_t mode) {
         if (!g_callThis0 || !g_callThis1 || !g_callThis2) return;
-        if (!IsValidPtr(g_mtJob.bpAddr) || g_mtJob.pvehArg == 0) return;
+        if (!IsValidPtr(bpAddr) || pvehArg == 0) return;
 
         alignas(16) uint8_t attribInst[0x40] = {};
         alignas(16) uint8_t ratingObj[0x200] = {};
         alignas(16) uint8_t carWrap[0x40]    = {};
 
         g_inSelfDynoRecalc = 1;
-        g_callThis2(g_nfsBase + 0x2380u, attribInst, g_mtJob.pvehArg, 0u);
+        g_callThis2(g_nfsBase + 0x2380u, attribInst, pvehArg, 0u);
         if (*reinterpret_cast<uint32_t*>(attribInst) != 0) {
-            uint32_t okB = g_callThis2(g_nfsBase + 0x38EB80u, reinterpret_cast<void*>(g_mtJob.bpAddr),
+            uint32_t okB = g_callThis2(g_nfsBase + 0x38EB80u, reinterpret_cast<void*>(bpAddr),
                                        reinterpret_cast<uint32_t>(attribInst), 1u);
             if ((okB & 0xFFu) != 0) {
-                uint32_t modeVal = g_mtJob.mode;
-                if (modeVal > 3u) modeVal = 0u;
+                uint32_t modeVal = (mode <= 3u) ? mode : 0u;
                 g_callThis1(g_nfsBase + 0x318C60u, ratingObj, reinterpret_cast<uint32_t>(&modeVal));
                 uint32_t collPtr = g_callThis1(g_nfsBase + 0x2420u, attribInst, 0u);
                 if (IsValidPtr(collPtr)) {
@@ -1412,6 +1617,73 @@ static void ExecuteMainThreadJob() {
             g_callThis0(g_nfsBase + 0x1301F0u, attribInst);
         }
         g_inSelfDynoRecalc = 0;
+    };
+
+    if (g_mtJob.type == MainThreadJob::JOB_RECALC_DYNO) {
+        runDynoRecalcNow(g_mtJob.bpAddr, g_mtJob.pvehArg, g_mtJob.mode);
+        return;
+    }
+
+    if (g_mtJob.type == MainThreadJob::JOB_WRITE_SLIDERS_AND_RECALC) {
+        g_mtJob.outWrittenCount = 0;
+        for (int i = 0; i < g_mtJob.sliderOpCount; ++i) {
+            const auto& op = g_mtJob.sliderOps[i];
+            float nv = std::max(-1.0f, std::min(1.0f, op.newVal));
+            bool wrote = false;
+
+            // 1. Постоянные записи карьеры (FECustomizationRecord + 0x730 + bpIdx * 4)
+            for (int c = 0; c < g_mtJob.crTargetCount; ++c) {
+                if (SafeWriteF32(g_mtJob.crTargets[c] + 0x730u + op.bpIdx * 4u, nv)) wrote = true;
+            }
+            // 2. Все живые копии Blueprint (включая TuningScreen + 0xE0)
+            uint32_t relOff = 0x205Cu + op.bpIdx * 12u;
+            for (int b = 0; b < g_mtJob.bpTargetCount; ++b) {
+                if (SafeWriteF32(g_mtJob.bpTargets[b] + relOff, nv)) wrote = true;
+            }
+            // 3. Активное дерево eastl::map (TuningData + 0x2C или TuningMap)
+            if (IsValidPtr(op.mapNodePtr)) {
+                uint32_t k0 = SafeReadU32(op.mapNodePtr + 0x10u);
+                uint32_t k1 = SafeReadU32(op.mapNodePtr + 0x14u);
+                if ((k0 == SLIDER_CLASS_STD || k0 == SLIDER_CLASS_CAM) && k1 == op.hash) {
+                    if (SafeWriteF32(op.mapNodePtr + 0x1Cu, nv)) wrote = true;
+                }
+            }
+            // 4. Синхронизация UI-виджета ползунка в меню Тюнинга без хрупкой эвристики < 0.30f
+            if (g_mtJob.updateUiWidgets) {
+                uint32_t wPtr = 0;
+                AcquireSRWLockShared(&g_stateLock);
+                for (int w = 0; w < UI_WIDGET_CAP; ++w) {
+                    if (g_uiWidgets[w].hash == op.hash && IsValidPtr(g_uiWidgets[w].widgetPtr)) {
+                        wPtr = g_uiWidgets[w].widgetPtr;
+                        break;
+                    }
+                }
+                ReleaseSRWLockShared(&g_stateLock);
+                if (IsValidPtr(wPtr)) {
+                    float scale = SafeReadF32(wPtr + 0x114u);
+                    float orig  = SafeReadF32(wPtr + 0x120u);
+                    float curF0 = SafeReadF32(wPtr + 0xF0u);
+                    float curF4 = SafeReadF32(wPtr + 0xF4u);
+                    float curF8 = SafeReadF32(wPtr + 0xF8u);
+                    if (IsFiniteFloat(scale) && std::fabs(scale) > 0.01f && std::fabs(scale) < 5000.0f &&
+                        IsFiniteFloat(orig) && IsFiniteFloat(curF0)) {
+                        float newUiPos = nv * scale + orig;
+                        if (IsFiniteFloat(newUiPos)) {
+                            SafeWriteF32(wPtr + 0xF0u, newUiPos);
+                            if (IsFiniteFloat(curF4)) SafeWriteF32(wPtr + 0xF4u, newUiPos);
+                            if (IsFiniteFloat(curF8)) SafeWriteF32(wPtr + 0xF8u, newUiPos);
+                            wrote = true;
+                        }
+                    }
+                }
+            }
+            if (wrote) g_mtJob.outWrittenCount++;
+        }
+
+        if (g_mtJob.outWrittenCount > 0 && g_mtJob.doDynoRecalc) {
+            runDynoRecalcNow(g_mtJob.bpAddr, g_mtJob.pvehArg, g_mtJob.mode);
+        }
+        return;
     }
 }
 
@@ -1542,8 +1814,8 @@ static int ScanHeapForCustRecs(uint32_t activeBp, bool force) {
                 uint32_t chunkAddr = regBase + chunkOff;
                 uint32_t toRead = std::min(65536u, regSize - chunkOff);
                 if (toRead < 4u) break;
-                SIZE_T br = 0;
-                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(chunkAddr), buf.data(), toRead, &br) || br < 4u) continue;
+                if (!SafeRead(chunkAddr, buf.data(), toRead)) continue;
+                size_t br = toRead;
                 for (size_t off = 0; off + 4 <= br; off += 4) {
                     if (*reinterpret_cast<const uint32_t*>(buf.data() + off) != ctHash) continue;
                     uint32_t hitAddr = chunkAddr + static_cast<uint32_t>(off);
@@ -1898,99 +2170,146 @@ static void HandleCommand(
         std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg), "Выбран BP %d/%d (0x%08X)", nextI + 1, (int)cands.size(), g_ws.pinnedBpAddr);
         return;
     }
-    auto writeOneSlider = [&](int sIdx, float newVal, float oldVal) -> bool {
-        if (sIdx < 0 || sIdx >= NUM_SLIDERS) return false;
-        uint32_t hash = SLIDER_DEFS[sIdx].hash;
-        uint32_t bpIdx = static_cast<uint32_t>(SLIDER_DEFS[sIdx].bpIdx);
-        newVal = std::max(-1.0f, std::min(1.0f, newVal));
-        bool wrote = false;
+    auto commitSliderBatch = [&](const std::vector<std::pair<int, float>>& ops) -> int {
+        if (ops.empty()) return 0;
 
-        // 1. Запись напрямую во ВСЕ постоянные записи карьеры активной машины ([FECustomizationRecord + 0x730 + bpIdx * 4])!
-        uint32_t curCarType0 = (IsValidPtr(g_ws.activeBpAddr) && IsValidBlueprint(g_ws.activeBpAddr)) ? SafeReadU32(g_ws.activeBpAddr) : 0u;
-        if (curCarType0 != 0) {
-            uint32_t bpMode = SafeReadU32(g_ws.activeBpAddr + 0x2050);
+        g_mtJob = MainThreadJob{};
+        g_mtJob.type = MainThreadJob::JOB_WRITE_SLIDERS_AND_RECALC;
+        g_mtJob.updateUiWidgets = inTuningUi;
+
+        // 1. Собираем все постоянные записи карьеры (сначала прямая кэш-связка BP->CustRec, затем пул)
+        auto addCrTarget = [&](uint32_t cr) {
+            if (!IsValidPtr(cr) || g_mtJob.crTargetCount >= MainThreadJob::MAX_BATCH_CRS) return;
+            for (int i = 0; i < g_mtJob.crTargetCount; ++i) if (g_mtJob.crTargets[i] == cr) return;
+            g_mtJob.crTargets[g_mtJob.crTargetCount++] = cr;
+        };
+
+        uint32_t activeBp = g_ws.activeBpAddr;
+        bool validBp = IsValidPtr(activeBp) && IsValidBlueprint(activeBp);
+        uint32_t curCarType0 = validBp ? SafeReadU32(activeBp) : 0u;
+        if (validBp && curCarType0 != 0) {
+            uint32_t directCr = LookupCustRecForBp(activeBp);
+            if (IsValidPtr(directCr) && IsLiveCustRec(directCr, curCarType0)) {
+                addCrTarget(directCr);
+            }
+            uint32_t bpMode = SafeReadU32(activeBp + 0x2050u);
             float bpSl[NUM_SLIDERS] = {}; int dNz = 0;
-            bool hasSl = ReadSlidersFromBp(g_ws.activeBpAddr, bpSl, dNz);
-            std::vector<uint32_t> matchedCrs;
+            bool hasSl = ReadSlidersFromBp(activeBp, bpSl, dNz);
             for (auto it = g_ws.custRecPool.begin(); it != g_ws.custRecPool.end(); ) {
                 if (!IsLiveCustRec(it->first, 0)) { it = g_ws.custRecPool.erase(it); continue; }
-                if (it->second.carType0 == curCarType0 && DoesCustRecMatchBp(it->first, g_ws.activeBpAddr, curCarType0, bpMode, hasSl ? bpSl : nullptr, false)) {
-                    matchedCrs.push_back(it->first);
+                if (it->second.carType0 == curCarType0 &&
+                    DoesCustRecMatchBp(it->first, activeBp, curCarType0, bpMode, hasSl ? bpSl : nullptr, false)) {
+                    addCrTarget(it->first);
                 }
                 ++it;
             }
-            if (matchedCrs.empty()) {
-                ScanHeapForCustRecs(g_ws.activeBpAddr, true);
+            if (g_mtJob.crTargetCount == 0) {
+                ScanHeapForCustRecs(activeBp, true);
                 for (const auto& kv : g_ws.custRecPool) {
-                    if (kv.second.carType0 == curCarType0 && DoesCustRecMatchBp(kv.first, g_ws.activeBpAddr, curCarType0, bpMode, hasSl ? bpSl : nullptr, false)) {
-                        matchedCrs.push_back(kv.first);
+                    if (kv.second.carType0 == curCarType0 &&
+                        DoesCustRecMatchBp(kv.first, activeBp, curCarType0, bpMode, hasSl ? bpSl : nullptr, false)) {
+                        addCrTarget(kv.first);
                     }
                 }
             }
-            for (uint32_t cr : matchedCrs) {
-                if (SafeWriteF32(cr + 0x730u + bpIdx * 4u, newVal)) wrote = true;
+        }
+
+        // 2. Собираем все живые копии Blueprint (включая встроенный TuningScreen + 0xE0)
+        auto addBpTarget = [&](uint32_t bp) {
+            if (!IsValidPtr(bp) || g_mtJob.bpTargetCount >= MainThreadJob::MAX_BATCH_BPS) return;
+            for (int i = 0; i < g_mtJob.bpTargetCount; ++i) if (g_mtJob.bpTargets[i] == bp) return;
+            g_mtJob.bpTargets[g_mtJob.bpTargetCount++] = bp;
+        };
+        if (validBp) {
+            if (g_ws.pinnedBpAddr != 0) {
+                addBpTarget(g_ws.pinnedBpAddr);
+            } else {
+                std::vector<uint32_t> bps = CollectMatchingBps(g_ws.activeCanonHash, (g_raceDayActive != 0));
+                for (uint32_t bp : bps) addBpTarget(bp);
+                addBpTarget(activeBp);
+            }
+        }
+        if (inTuningUi && IsValidPtr(g_tuningScreenPtr)) {
+            uint32_t tsBp = g_tuningScreenPtr + 0xE0u;
+            if (IsValidBlueprint(tsBp)) addBpTarget(tsBp);
+        }
+
+        // 3. Заполняем пакет операций записи ползунков
+        for (const auto& kv : ops) {
+            int sIdx = kv.first;
+            if (sIdx < 0 || sIdx >= NUM_SLIDERS) continue;
+            if (g_mtJob.sliderOpCount >= MainThreadJob::MAX_BATCH_SLIDERS) break;
+            auto& op = g_mtJob.sliderOps[g_mtJob.sliderOpCount++];
+            op.hash   = SLIDER_DEFS[sIdx].hash;
+            op.bpIdx  = static_cast<uint32_t>(SLIDER_DEFS[sIdx].bpIdx);
+            op.newVal = std::max(-1.0f, std::min(1.0f, kv.second));
+            auto itNode = liveNodes.find(op.hash);
+            op.mapNodePtr = (itNode != liveNodes.end() && IsValidPtr(itNode->second)) ? itNode->second : 0u;
+        }
+
+        // 4. Подготавливаем параметры мгновенного Dyno-пересчёта в том же кадре main-thread
+        if (validBp && curCarType0 != 0) {
+            uint32_t pvehArg = 0;
+            auto itPveh = g_ws.pvehArgByCtHash.find(curCarType0);
+            if (itPveh != g_ws.pvehArgByCtHash.end()) pvehArg = itPveh->second;
+            else if (g_lastPvehArg != 0 && (g_lastPvehArgBp == activeBp || g_ws.activeBpAddr == activeBp)) pvehArg = g_lastPvehArg;
+            if (pvehArg != 0) {
+                uint32_t modeV = SafeReadU32(activeBp + 0x2050u);
+                if (modeV > 3u) modeV = g_ws.activeMode;
+                g_mtJob.bpAddr  = activeBp;
+                g_mtJob.pvehArg = pvehArg;
+                g_mtJob.mode    = modeV;
+                g_mtJob.doDynoRecalc = true;
             }
         }
 
-        // 2. Запись во все живые копии Blueprint (включая встроенный TuningScreen + 0xE0)
-        if (IsValidPtr(g_ws.activeBpAddr) && IsValidBlueprint(g_ws.activeBpAddr)) {
-            uint32_t relOff = 0x205Cu + bpIdx * 12u;
-            std::vector<uint32_t> bps = CollectMatchingBps(g_ws.activeCanonHash, (g_raceDayActive != 0));
-            if (g_ws.pinnedBpAddr != 0) { bps.clear(); bps.push_back(g_ws.pinnedBpAddr); }
-            if (bps.empty()) bps.push_back(g_ws.activeBpAddr);
-            for (uint32_t bp : bps) if (SafeWriteF32(bp + relOff, newVal)) wrote = true;
+        if (RunMainThreadJob(600u)) {
+            return g_mtJob.outWrittenCount;
         }
 
-        // 3. Запись в активное дерево eastl::map (TuningData + 0x2C или TuningMap)
-        auto itNode = liveNodes.find(hash);
-        if (itNode != liveNodes.end() && IsValidPtr(itNode->second)) {
-            uint32_t k0 = SafeReadU32(itNode->second + 0x10), k1 = SafeReadU32(itNode->second + 0x14);
-            if ((k0 == SLIDER_CLASS_STD || k0 == SLIDER_CLASS_CAM) && k1 == hash) {
-                if (SafeWriteF32(itNode->second + 0x1C, newVal)) wrote = true;
+        // Запасной путь, если WH_GETMESSAGE-хук ещё не готов (выполняем запись напрямую)
+        int fallbackWritten = 0;
+        for (int i = 0; i < g_mtJob.sliderOpCount; ++i) {
+            const auto& op = g_mtJob.sliderOps[i];
+            bool wrote = false;
+            for (int c = 0; c < g_mtJob.crTargetCount; ++c) {
+                if (SafeWriteF32(g_mtJob.crTargets[c] + 0x730u + op.bpIdx * 4u, op.newVal)) wrote = true;
             }
-        }
-
-        // 4. Синхронизация активного UI-виджета ползунка в меню Тюнинга ([+0xF0/+0xF4/+0xF8])
-        if (inTuningUi) {
-            for (int i = 0; i < UI_WIDGET_CAP; ++i) {
-                if (g_uiWidgets[i].hash == hash && IsValidPtr(g_uiWidgets[i].widgetPtr)) {
-                    uint32_t wPtr = g_uiWidgets[i].widgetPtr;
-                    float scale = SafeReadF32(wPtr + 0x114), orig = SafeReadF32(wPtr + 0x120);
-                    float curF0 = SafeReadF32(wPtr + 0xF0), curF4 = SafeReadF32(wPtr + 0xF4), curF8 = SafeReadF32(wPtr + 0xF8);
-                    if (IsFiniteFloat(scale) && std::fabs(scale) > 0.01f && std::fabs(scale) < 5000.0f && IsFiniteFloat(orig) && IsFiniteFloat(curF0)) {
-                        if (std::fabs(((curF0 - orig) / scale) - oldVal) < 0.30f) {
-                            float newUiPos = newVal * scale + orig;
-                            SafeWriteF32(wPtr + 0xF0, newUiPos);
-                            if (IsFiniteFloat(curF4) && std::fabs(curF4 - curF0) < 1.0f) SafeWriteF32(wPtr + 0xF4, newUiPos);
-                            if (IsFiniteFloat(curF8) && std::fabs(curF8 - curF0) < 1.0f) SafeWriteF32(wPtr + 0xF8, newUiPos);
-                            wrote = true;
-                        }
-                    }
-                    break;
+            uint32_t relOff = 0x205Cu + op.bpIdx * 12u;
+            for (int b = 0; b < g_mtJob.bpTargetCount; ++b) {
+                if (SafeWriteF32(g_mtJob.bpTargets[b] + relOff, op.newVal)) wrote = true;
+            }
+            if (IsValidPtr(op.mapNodePtr)) {
+                uint32_t k0 = SafeReadU32(op.mapNodePtr + 0x10u);
+                uint32_t k1 = SafeReadU32(op.mapNodePtr + 0x14u);
+                if ((k0 == SLIDER_CLASS_STD || k0 == SLIDER_CLASS_CAM) && k1 == op.hash) {
+                    if (SafeWriteF32(op.mapNodePtr + 0x1Cu, op.newVal)) wrote = true;
                 }
             }
+            if (wrote) fallbackWritten++;
         }
-        return wrote;
+        return fallbackWritten;
     };
 
     if (cmdType == CMD_SET_SLIDER) {
         int sIdx = findSliderIndexByHash(p1);
         if (sIdx < 0) return;
-        bool wrote = writeOneSlider(sIdx, fp, g_shm->sliders[sIdx].value);
-        if (wrote) TriggerLiveDynoRecalc(g_ws.activeBpAddr);
+        std::vector<std::pair<int, float>> ops;
+        ops.emplace_back(sIdx, fp);
+        bool wrote = commitSliderBatch(ops) > 0;
         g_ws.lastActiveActivityTick = GetTickCount();
         g_ws.lastFastPubHash = 0;
         g_shm->cmdResultOk = wrote ? 1u : 0u;
         return;
     }
     if (cmdType == CMD_RESET_SLIDERS) {
-        int resetCnt = 0;
+        std::vector<std::pair<int, float>> ops;
         for (int i = 0; i < NUM_SLIDERS; ++i) {
             if (g_shm->sliders[i].locked == 0 && g_shm->sliders[i].editable != 0) {
-                if (writeOneSlider(i, 0.0f, g_shm->sliders[i].value)) resetCnt++;
+                ops.emplace_back(i, 0.0f);
             }
         }
-        if (resetCnt > 0) TriggerLiveDynoRecalc(g_ws.activeBpAddr);
+        int resetCnt = commitSliderBatch(ops);
         g_ws.lastActiveActivityTick = GetTickCount();
         g_ws.lastFastPubHash = 0;
         g_shm->cmdResultOk = (resetCnt > 0) ? 1u : 0u;
@@ -2188,11 +2507,14 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             if (g_monCtxMode != CTX_TUNING_UI) g_monCtxMode = CTX_RACEDAY_HUB;
         }
 
-        uint32_t s1 = g_hookSnapSeq;
+        uint32_t s1 = g_hookSnapSeq.load(std::memory_order_acquire);
         if (s1 != 0 && (s1 & 1u) == 0 && s1 != lastSeenHookSeq) {
             HookGarageSnap tmp;
             std::memcpy(&tmp, &g_pubSnap, sizeof(tmp));
-            if (g_hookSnapSeq == s1) { localSnap = tmp; lastSeenHookSeq = s1; haveSnap = true; }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (g_hookSnapSeq.load(std::memory_order_acquire) == s1) {
+                localSnap = tmp; lastSeenHookSeq = s1; haveSnap = true;
+            }
         }
 
         // Сначала читаем статическую таблицу RideInfo (nfs.exe+6EAA48) и проиндексируем VLT,
@@ -2200,6 +2522,21 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         IngestBpRing();
         if (!g_ws.vltReady) {
             EnsureVltIndexed(haveSnap ? localSnap.pvehCollPtr : 0u);
+        }
+
+        // Читаем консистентную четвёрку (bpPtr, pvehArg, carMode, ctHash) из гаражного хука 00575F70
+        GarageDirectCarState directCar = {};
+        uint32_t directSeq = 0;
+        bool hasDirectCar = ReadGarageDirect(directCar, directSeq) &&
+                            IsValidBlueprint(directCar.bpPtr) &&
+                            SafeReadU32(directCar.bpPtr) == directCar.ctHash;
+        if (hasDirectCar) {
+            if (directCar.ctHash != 0 && directCar.pvehArg != 0) {
+                g_ws.pvehArgByCtHash[directCar.ctHash] = directCar.pvehArg;
+            }
+            if (g_ws.vltReady) {
+                RegisterBp(directCar.bpPtr, 0, g_bpRingSeq + 1, true);
+            }
         }
 
         // Запоминаем pvehArg для активного ctHash (для живого пересчёта колонки «Текущее»)
@@ -2259,7 +2596,9 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             g_ws.activeMode = localSnap.carMode; g_ws.pinnedBpAddr = 0; g_ws.activeBpAddr = 0;
             g_ws.curBounds.clear(); g_ws.hasLiveBounds = false; g_ws.lastBoundsTdPtr = 0; g_ws.curPartsSig.clear();
             g_ws.tuningMapSeqAtCarSwitch = g_tuningMapSeq;
+            AcquireSRWLockExclusive(&g_stateLock);
             std::memset(g_uiWidgets, 0, sizeof(g_uiWidgets));
+            ReleaseSRWLockExclusive(&g_stateLock);
         } else if (!varHash.empty()) {
             g_ws.activeVarHash = varHash;
         }
@@ -2281,8 +2620,8 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             g_ws.lastCtxModeSeen = g_monCtxMode;
             g_ws.lastInTuningUiSeen = inTuningUi;
             g_ws.lastActiveActivityTick = now;
-            if (!g_ws.activeCanonHash.empty()) {
-                // При входе/выходе в Тюнинг или Стайлинг сразу ловим рабочую копию Blueprint!
+            if (!g_ws.activeCanonHash.empty() && !hasDirectCar) {
+                // Если нет прямого Blueprint* из гаражного хука, ловим рабочую копию сканом
                 ScanHeapForBlueprints(false);
             }
         }
@@ -2316,19 +2655,40 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
 
         uint32_t candCount = 0, candIdx = 0;
         std::string bpSourceLabel;
-        uint32_t activeBp = ResolveActiveBp(
-            g_ws.activeCanonHash, g_monCtxMode,
-            haveSnap ? localSnap.carPtr : 0, haveSnap ? localSnap.ratingPtr : 0,
-            liveMapVals, candCount, candIdx, bpSourceLabel,
-            carOrModeChanged || ctxChanged
-        );
+        uint32_t activeBp = 0;
+
+        // Пункт 1: в Гараже и Тюнинге используем точный Blueprint* из [EBP-0x32C]+0x2C напрямую,
+        // без ожидания входа в Autosculpt и без 2-гигабайтного скана кучи.
+        bool canUseDirectBp = hasDirectCar && (g_ws.pinnedBpAddr == 0) &&
+                              (g_monCtxMode == CTX_GARAGE || g_monCtxMode == CTX_TUNING_UI || inTuningUi);
+        if (canUseDirectBp) {
+            uint32_t dType = GetBpCarTypeId(directCar.bpPtr);
+            std::string dHash = IdentifyBpCarModel(directCar.bpPtr, dType);
+            if (g_ws.activeCanonHash.empty() || dHash.empty() || dHash == g_ws.activeCanonHash) {
+                activeBp = directCar.bpPtr;
+                candCount = 1;
+                candIdx = 0;
+                bpSourceLabel = "GarageDirect";
+            }
+        }
+        if (activeBp == 0) {
+            activeBp = ResolveActiveBp(
+                g_ws.activeCanonHash, g_monCtxMode,
+                haveSnap ? localSnap.carPtr : 0, haveSnap ? localSnap.ratingPtr : 0,
+                liveMapVals, candCount, candIdx, bpSourceLabel,
+                carOrModeChanged || ctxChanged
+            );
+        }
         g_ws.activeBpAddr = activeBp;
 
+        std::atomic_thread_fence(std::memory_order_acquire);
         uint32_t reqSeq = g_shm->cmdSeq;
         if (reqSeq != lastCmdHandled) {
             HandleCommand(g_shm->cmdType, g_shm->cmdParam1, g_shm->cmdParam2, g_shm->cmdFParam, liveMapNodes, inTuningUi);
             lastCmdHandled = reqSeq;
+            std::atomic_thread_fence(std::memory_order_release);
             g_shm->cmdAckSeq = reqSeq;
+            if (g_hAckEvent) SetEvent(g_hAckEvent);
             if (g_shm->cmdType == CMD_RESCAN_BP || g_shm->cmdType == CMD_CYCLE_BP) {
                 activeBp = ResolveActiveBp(
                     g_ws.activeCanonHash, g_monCtxMode,
@@ -2509,6 +2869,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         g_ws.lastPublishTick = now;
         // Publish Fast State
         g_shm->fastSeq = g_shm->fastSeq + 1;
+        std::atomic_thread_fence(std::memory_order_release);
         g_shm->hookSnapSeq = lastSeenHookSeq; g_shm->hasValidSnap = haveSnap ? 1u : 0u;
         uint32_t effCtxMode = g_monCtxMode;
         if (inTuningUi) {
@@ -2570,6 +2931,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         for (int i = 0; i < NUM_INSPECT_SLOTS; ++i) {
             g_shm->inspectW1[i] = inspW1[i]; g_shm->inspectW2[i] = inspW2[i]; g_shm->inspectIdx[i] = inspIdx[i];
         }
+        std::atomic_thread_fence(std::memory_order_release);
         g_shm->fastSeq = g_shm->fastSeq + 1;
         }
 
@@ -2590,6 +2952,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         if (!g_ws.activeCanonHash.empty() && catHash != g_ws.lastCatalogKeyHash) {
             g_ws.lastCatalogKeyHash = catHash;
             g_shm->catalogSeq = g_shm->catalogSeq + 1;
+            std::atomic_thread_fence(std::memory_order_release);
             std::strncpy(g_shm->catalogCarHash, g_ws.activeCanonHash.c_str(), sizeof(g_shm->catalogCarHash) - 1);
             g_shm->catalogCarHash[sizeof(g_shm->catalogCarHash) - 1] = '\0';
             for (int i = 0; i < NUM_INSPECT_SLOTS; ++i) {
@@ -2629,6 +2992,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
                     }
                 }
             }
+            std::atomic_thread_fence(std::memory_order_release);
             g_shm->catalogSeq = g_shm->catalogSeq + 1;
         }
 
@@ -2646,6 +3010,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
     if (g_hMtDoneEvt) { CloseHandle(g_hMtDoneEvt); g_hMtDoneEvt = nullptr; }
     if (g_trampMem) { VirtualFree(g_trampMem, 0, MEM_RELEASE); g_trampMem = nullptr; }
     if (g_shm) { g_shm->dllUnloaded = 1; UnmapViewOfFile(g_shm); g_shm = nullptr; }
+    if (g_hAckEvent) { CloseHandle(g_hAckEvent); g_hAckEvent = nullptr; }
     if (g_hCmdEvent) { CloseHandle(g_hCmdEvent); g_hCmdEvent = nullptr; }
     if (g_hMap) { CloseHandle(g_hMap); g_hMap = nullptr; }
     FreeLibraryAndExitThread(g_hSelf, 0);
@@ -2662,6 +3027,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*lpReserved*/) {
         g_hMap = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(ShmSharedState), SHM_NAME);
         if (!g_hMap) return FALSE;
         g_hCmdEvent = CreateEventA(nullptr, FALSE, FALSE, SHM_CMD_EVENT_NAME);
+        g_hAckEvent = CreateEventA(nullptr, FALSE, FALSE, SHM_ACK_EVENT_NAME);
         g_shm = reinterpret_cast<ShmSharedState*>(MapViewOfFile(g_hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ShmSharedState)));
         if (!g_shm) { CloseHandle(g_hMap); g_hMap = nullptr; return FALSE; }
         if (g_shm->magic != SHM_MAGIC || g_shm->version != SHM_VERSION) {
@@ -2669,6 +3035,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*lpReserved*/) {
             g_shm->magic = SHM_MAGIC; g_shm->version = SHM_VERSION;
         }
         g_shm->dllPid = GetCurrentProcessId();
+        g_shm->dllHeartbeat = GetTickCount();
         g_shm->unloadRequested = 0;
         g_shm->dllUnloaded = 0;
 

@@ -14,7 +14,7 @@ add_library(statsEdps_hooks SHARED
 )
 target_compile_definitions(statsEdps_hooks PRIVATE STATSEDPS_IS_DLL)
 target_include_directories(statsEdps_hooks PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common)
-set_target_properties(statsEdps_hooks PROPERTIES PREFIX "" OUTPUT_NAME "statsEdps_hooks")
+set_target_properties(statsEdps_hooks PROPERTIES PREFIX "" OUTPUT_NAME "statsEdps" SUFFIX ".asi")
 
 add_executable(statsEdps WIN32
     app_exe/main_app.cpp

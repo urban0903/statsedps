@@ -15,7 +15,7 @@
 
 #include "db_and_ipc.h"
 
-static_assert(sizeof(void*) == 4, "statsEdps.exe MUST be compiled as 32-bit x86 (Win32) to inject statsEdps_hooks.dll into nfs.exe!");
+static_assert(sizeof(void*) == 4, "statsEdps.exe MUST be compiled as 32-bit x86 (Win32) to match statsEdps.asi Shared Memory layout!");
 
 // ============================================================================
 // UI Geometry & Palette (matches our dark theme, 860 x 948 client area)

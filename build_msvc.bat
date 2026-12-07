@@ -32,11 +32,11 @@ if errorlevel 1 ( echo [ERROR] DLL rc failed! & pause & exit /b 1 )
 rc /nologo /I common /fo bin\ver_exe.res common\version.rc
 if errorlevel 1 ( echo [ERROR] EXE rc failed! & pause & exit /b 1 )
 
-echo [2/4] Building bin\statsEdps_hooks.dll (x86)...
+echo [2/4] Building bin\statsEdps.asi (x86)...
 cl /nologo /std:c++17 /O2 /MT /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /LD ^
    /I common hook_dll\statsEdps_hooks.cpp bin\ver_dll.res ^
-   /Fe:bin\statsEdps_hooks.dll /Fo:bin\ /link /NOLOGO user32.lib kernel32.lib
-if errorlevel 1 ( echo [ERROR] DLL build failed! & pause & exit /b 1 )
+   /Fe:bin\statsEdps.asi /Fo:bin\ /link /NOLOGO user32.lib kernel32.lib
+if errorlevel 1 ( echo [ERROR] ASI build failed! & pause & exit /b 1 )
 
 echo [3/4] Building bin\statsEdps.exe (x86)...
 cl /nologo /std:c++17 /O2 /MT /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE ^
@@ -46,5 +46,6 @@ cl /nologo /std:c++17 /O2 /MT /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /DUNICODE /
 if errorlevel 1 ( echo [ERROR] EXE build failed! & pause & exit /b 1 )
 
 del /q bin\*.obj bin\*.exp bin\*.lib bin\*.res 2>nul
-echo [4/4] SUCCESS: bin\statsEdps.exe + bin\statsEdps_hooks.dll
+echo [4/4] SUCCESS: bin\statsEdps.exe + bin\statsEdps.asi
+echo Copy bin\statsEdps.asi into your NFS ProStreet scripts\ folder (requires Ultimate ASI Loader dinput8.dll).
 pause

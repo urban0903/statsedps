@@ -4,7 +4,7 @@
 #include "version.h"
 
 // ============================================================================
-// Shared IPC Contract between statsEdps.exe (Win32) and statsEdps_hooks.dll (Win32)
+// Shared IPC Contract between statsEdps.exe (Win32) and statsEdps.asi (Win32)
 // Both binaries MUST be compiled as 32-bit x86 (Win32) to match nfs.exe!
 // ============================================================================
 
@@ -16,6 +16,7 @@ static constexpr uint32_t SHM_MAGIC   = 0x53454450u; // 'SEDP'
 static constexpr uint32_t SHM_VERSION = (STATSEDPS_VER_MAJOR * 10000u) + (STATSEDPS_VER_MINOR * 100u) + STATSEDPS_VER_PATCH;
 static constexpr const char* SHM_NAME           = "Local\\statsEdpsSHM_" STATSEDPS_VER_STR;
 static constexpr const char* SHM_CMD_EVENT_NAME = "Local\\statsEdpsCmdEvt_" STATSEDPS_VER_STR;
+static constexpr const char* SHM_ACK_EVENT_NAME = "Local\\statsEdpsAckEvt_" STATSEDPS_VER_STR;
 
 static constexpr int NUM_SLIDERS       = 30;
 static constexpr int NUM_UPGRADE_PARTS = 8;

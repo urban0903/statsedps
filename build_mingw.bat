@@ -28,8 +28,8 @@ if defined RC (
 
 %CXX% -m32 -std=c++17 -O2 -shared -finput-charset=UTF-8 -fexec-charset=UTF-8 ^
       -D_CRT_SECURE_NO_WARNINGS -Icommon hook_dll/statsEdps_hooks.cpp %DLL_RES% ^
-      -o bin/statsEdps_hooks.dll -static -static-libgcc -static-libstdc++ -luser32 -lkernel32
-if errorlevel 1 ( echo [ERROR] DLL build failed! & pause & exit /b 1 )
+      -o bin/statsEdps.asi -static -static-libgcc -static-libstdc++ -luser32 -lkernel32
+if errorlevel 1 ( echo [ERROR] ASI build failed! & pause & exit /b 1 )
 
 %CXX% -m32 -std=c++17 -O2 -mwindows -finput-charset=UTF-8 -fexec-charset=UTF-8 ^
       -D_CRT_SECURE_NO_WARNINGS -DUNICODE -D_UNICODE -Icommon app_exe/main_app.cpp %EXE_RES% ^
@@ -38,5 +38,6 @@ if errorlevel 1 ( echo [ERROR] DLL build failed! & pause & exit /b 1 )
 if errorlevel 1 ( echo [ERROR] EXE build failed! & pause & exit /b 1 )
 
 del /q bin\*.o 2>nul
-echo SUCCESS: bin\statsEdps.exe + bin\statsEdps_hooks.dll
+echo SUCCESS: bin\statsEdps.exe + bin\statsEdps.asi
+echo Copy bin\statsEdps.asi into your NFS ProStreet scripts\ folder (requires Ultimate ASI Loader dinput8.dll).
 pause

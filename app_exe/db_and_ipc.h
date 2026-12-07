@@ -2,10 +2,10 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <tlhelp32.h>
 #include <commdlg.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -473,93 +473,24 @@ struct Databases {
 };
 
 // ============================================================================
-// Process Attachment, DLL Auto-Injection & Shared Memory IPC Client
+// Pure Shared-Memory IPC Client (No DLL Injection — connects to statsEdps.asi)
 // ============================================================================
 class GameBridge {
     HANDLE          hMap = nullptr;
     HANDLE          hCmdEvent = nullptr;
+    HANDLE          hAckEvent = nullptr;
     ShmSharedState* shm  = nullptr;
     DWORD           attachedPid = 0;
     uint32_t        lastConnectTryTick = 0;
     bool            syncedKnownTypes = false;
-    std::string     statusText = "Ожидание процесса nfs.exe...";
-
-    static DWORD FindNfsPid() {
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap == INVALID_HANDLE_VALUE) return 0;
-        PROCESSENTRY32W pe = {};
-        pe.dwSize = sizeof(pe);
-        DWORD pid = 0;
-        if (Process32FirstW(snap, &pe)) {
-            do {
-                if (_wcsicmp(pe.szExeFile, L"nfs.exe") == 0) {
-                    pid = pe.th32ProcessID;
-                    break;
-                }
-            } while (Process32NextW(snap, &pe));
-        }
-        CloseHandle(snap);
-        return pid;
-    }
-
-    static bool IsDllLoaded(DWORD pid, const wchar_t* dllName) {
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-        if (snap == INVALID_HANDLE_VALUE) return false;
-        MODULEENTRY32W me = {};
-        me.dwSize = sizeof(me);
-        bool found = false;
-        if (Module32FirstW(snap, &me)) {
-            do {
-                if (_wcsicmp(me.szModule, dllName) == 0) { found = true; break; }
-            } while (Module32NextW(snap, &me));
-        }
-        CloseHandle(snap);
-        return found;
-    }
-
-    static bool InjectDll(DWORD pid, const std::wstring& fullDllPath, std::string& outErr) {
-        HANDLE hProc = OpenProcess(
-            PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
-            FALSE, pid
-        );
-        if (!hProc) {
-            outErr = "Не удалось открыть nfs.exe (запусти от имени администратора)";
-            return false;
-        }
-        size_t bytes = (fullDllPath.size() + 1) * sizeof(wchar_t);
-        LPVOID remoteMem = VirtualAllocEx(hProc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if (!remoteMem) {
-            CloseHandle(hProc);
-            outErr = "VirtualAllocEx failed";
-            return false;
-        }
-        if (!WriteProcessMemory(hProc, remoteMem, fullDllPath.c_str(), bytes, nullptr)) {
-            VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
-            CloseHandle(hProc);
-            outErr = "WriteProcessMemory failed";
-            return false;
-        }
-        HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
-        LPTHREAD_START_ROUTINE pLoadLib = reinterpret_cast<LPTHREAD_START_ROUTINE>(GetProcAddress(hK32, "LoadLibraryW"));
-        HANDLE hTh = CreateRemoteThread(hProc, nullptr, 0, pLoadLib, remoteMem, 0, nullptr);
-        if (!hTh) {
-            VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
-            CloseHandle(hProc);
-            outErr = "CreateRemoteThread failed (проверь, что EXE и DLL собраны как x86 32-bit)";
-            return false;
-        }
-        WaitForSingleObject(hTh, 3000);
-        CloseHandle(hTh);
-        VirtualFreeEx(hProc, remoteMem, 0, MEM_RELEASE);
-        CloseHandle(hProc);
-        return true;
-    }
+    std::string     statusText = "Ожидание игры (поместите statsEdps.asi в папку scripts\\ игры)...";
 
 public:
     bool isConnected() const {
-        if (!shm || attachedPid == 0) return false;
+        if (!shm) return false;
+        std::atomic_thread_fence(std::memory_order_acquire);
         return shm->magic == SHM_MAGIC && shm->version == SHM_VERSION &&
-               shm->dllPid == attachedPid && shm->dllUnloaded == 0 &&
+               shm->dllPid != 0 && shm->dllUnloaded == 0 &&
                (GetTickCount() - shm->dllHeartbeat) < 3000u;
     }
 
@@ -570,8 +501,15 @@ public:
         if (!hCmdEvent) {
             hCmdEvent = CreateEventA(nullptr, FALSE, FALSE, SHM_CMD_EVENT_NAME);
         }
+        if (!hAckEvent) {
+            hAckEvent = CreateEventA(nullptr, FALSE, FALSE, SHM_ACK_EVENT_NAME);
+        }
         if (shm) return;
-        hMap = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(ShmSharedState), SHM_NAME);
+
+        hMap = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, SHM_NAME);
+        if (!hMap) {
+            hMap = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(ShmSharedState), SHM_NAME);
+        }
         if (hMap) {
             shm = reinterpret_cast<ShmSharedState*>(MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ShmSharedState)));
             if (shm && (shm->magic != SHM_MAGIC || shm->version != SHM_VERSION)) {
@@ -585,68 +523,55 @@ public:
     void tickConnect(const Databases& dbs) {
         ensureSharedMem();
         if (isConnected()) {
+            DWORD curPid = shm->dllPid;
+            if (attachedPid != curPid) {
+                attachedPid = curPid;
+                syncedKnownTypes = false;
+                statusText = "Подключено к statsEdps.asi (PID " + std::to_string(curPid) + ")";
+            }
             if (!syncedKnownTypes) syncKnownCarTypes(dbs);
             return;
         }
+
         uint32_t now = GetTickCount();
-        if (now - lastConnectTryTick < 1000u) return;
+        if (now - lastConnectTryTick < 500u) return;
         lastConnectTryTick = now;
+
+        attachedPid = 0;
         syncedKnownTypes = false;
-
-        DWORD pid = FindNfsPid();
-        if (pid == 0) {
-            attachedPid = 0;
-            statusText = "Ожидание запуска nfs.exe...";
-            return;
-        }
-
-        if (shm && shm->dllPid == pid && shm->dllUnloaded == 0 && (now - shm->dllHeartbeat) < 2500u) {
-            attachedPid = pid;
-            statusText = "Подключено к nfs.exe (PID " + std::to_string(pid) + ")";
-            syncKnownCarTypes(dbs);
-            return;
-        }
-
-        std::string dllUtf8 = GetExeDirUtf8() + "\\statsEdps_hooks.dll";
-        if (!FileExistsUtf8(dllUtf8)) {
-            statusText = "Не найден statsEdps_hooks.dll рядом с statsEdps.exe!";
-            return;
-        }
-
-        if (!IsDllLoaded(pid, L"statsEdps_hooks.dll")) {
-            if (shm) { shm->unloadRequested = 0; shm->dllUnloaded = 0; }
-            std::string err;
-            if (!InjectDll(pid, Utf8ToWide(dllUtf8), err)) {
-                statusText = "Ошибка подключения: " + err;
-                return;
-            }
-            attachedPid = pid;
-            statusText = "Хуки внедрены в nfs.exe (PID " + std::to_string(pid) + ")";
-        } else {
-            attachedPid = pid;
-            if (!isConnected()) {
-                statusText = "В nfs.exe осталась старая DLL — перезапусти nfs.exe!";
-            } else {
-                statusText = "Подключено к nfs.exe (PID " + std::to_string(pid) + ")";
-            }
-        }
+        statusText = "Ожидание игры (поместите statsEdps.asi в папку scripts\\ игры)";
     }
 
     bool sendCommand(uint32_t cmdType, uint32_t p1 = 0, uint32_t p2 = 0, float fp = 0.0f,
                      bool waitAck = false, std::string* outMsg = nullptr, bool* outOk = nullptr) {
         if (!isConnected()) return false;
+        if (waitAck && hAckEvent) ResetEvent(hAckEvent);
+
         uint32_t nextSeq = shm->cmdSeq + 1;
         shm->cmdType   = cmdType;
         shm->cmdParam1 = p1;
         shm->cmdParam2 = p2;
         shm->cmdFParam = fp;
+        std::atomic_thread_fence(std::memory_order_release);
         shm->cmdSeq    = nextSeq;
+
         if (hCmdEvent) SetEvent(hCmdEvent);
         if (!waitAck) return true;
+
         uint32_t t0 = GetTickCount();
-        while (shm->cmdAckSeq != nextSeq && (GetTickCount() - t0) < 1500u) {
-            Sleep(1);
+        while (shm->cmdAckSeq != nextSeq) {
+            uint32_t elapsed = GetTickCount() - t0;
+            if (elapsed >= 1500u) break;
+            DWORD rem = 1500u - elapsed;
+            if (hAckEvent) {
+                WaitForSingleObject(hAckEvent, rem > 50u ? 50u : rem);
+            } else {
+                Sleep(1);
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
         }
+
+        std::atomic_thread_fence(std::memory_order_acquire);
         if (shm->cmdAckSeq == nextSeq) {
             if (outOk)  *outOk  = (shm->cmdResultOk != 0);
             if (outMsg) *outMsg = shm->cmdResultMsg;
@@ -672,11 +597,12 @@ public:
         outChanged = false;
         if (!isConnected()) return false;
         uint32_t s1 = shm->fastSeq;
+        std::atomic_thread_fence(std::memory_order_acquire);
         if (s1 == 0 || (s1 & 1u) != 0) return false;
         if (s1 == ioLastFastSeq) return true;
-        // Copy only fast header portion (before catalogSeq)
         size_t fastBytes = offsetof(ShmSharedState, catalogSeq);
         std::memcpy(&dst, shm, fastBytes);
+        std::atomic_thread_fence(std::memory_order_acquire);
         if (shm->fastSeq == s1) {
             ioLastFastSeq = s1;
             outChanged = true;
@@ -689,10 +615,12 @@ public:
         outChanged = false;
         if (!isConnected()) return false;
         uint32_t s1 = shm->catalogSeq;
+        std::atomic_thread_fence(std::memory_order_acquire);
         if (s1 == 0 || (s1 & 1u) != 0) return false;
         if (s1 == ioLastCatSeq) return true;
         std::memcpy(dst.catalogCarHash, shm->catalogCarHash, sizeof(dst.catalogCarHash));
         std::memcpy(dst.inspectSlots, shm->inspectSlots, sizeof(dst.inspectSlots));
+        std::atomic_thread_fence(std::memory_order_acquire);
         if (shm->catalogSeq == s1) {
             ioLastCatSeq = s1;
             outChanged = true;
@@ -701,17 +629,14 @@ public:
         return false;
     }
 
+    // В ASI-режиме закрытие GUI не выгружает statsEdps.asi из nfs.exe —
+    // повторный запуск statsEdps.exe мгновенно переподключится к работающей игре.
     void shutdownAndUnload() {
-        if (shm && isConnected()) {
-            shm->unloadRequested = 1;
-            if (hCmdEvent) SetEvent(hCmdEvent);
-            uint32_t t0 = GetTickCount();
-            while (shm->dllUnloaded == 0 && (GetTickCount() - t0) < 600u) {
-                Sleep(10);
-            }
-        }
+        if (hAckEvent) { CloseHandle(hAckEvent); hAckEvent = nullptr; }
         if (hCmdEvent) { CloseHandle(hCmdEvent); hCmdEvent = nullptr; }
         if (shm) { UnmapViewOfFile(shm); shm = nullptr; }
         if (hMap) { CloseHandle(hMap); hMap = nullptr; }
+        attachedPid = 0;
+        syncedKnownTypes = false;
     }
 };
