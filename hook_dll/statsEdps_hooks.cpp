@@ -197,6 +197,53 @@ struct GarageDirectCarState {
 static std::atomic<uint32_t> g_garageDirectSeq{0};
 static GarageDirectCarState  g_garageDirect = {};
 
+// Единый корень владения машиной (UserProfile + 0x28B0 + i*0x1870), захваченный на 0x00533D88
+// сразу ПОСЛЕ заполнения Blueprint из FECustomizationRecord (с фильтром стековых иконок 0x007EEA54).
+struct ActiveCareerContext {
+    uint32_t careerEntry;
+    uint32_t carHandle;
+    uint32_t bpSlot;
+    uint32_t custRec;
+    uint32_t bpPtr;
+    uint32_t ctHash;
+    uint32_t carMode;
+    uint32_t retAddr;
+    uint32_t tick;
+};
+static std::atomic<uint32_t> g_careerCtxSeq{0};
+static ActiveCareerContext   g_careerCtx = {};
+
+static void PublishCareerContext(uint32_t entry, uint32_t handle, uint32_t bpSlot, uint32_t custRec,
+                                 uint32_t bpPtr, uint32_t ctHash, uint32_t carMode, uint32_t retAddr) {
+    uint32_t s = g_careerCtxSeq.load(std::memory_order_relaxed);
+    g_careerCtxSeq.store(s + 1, std::memory_order_release);
+    g_careerCtx.careerEntry = entry;
+    g_careerCtx.carHandle   = handle;
+    g_careerCtx.bpSlot      = bpSlot;
+    g_careerCtx.custRec     = custRec;
+    g_careerCtx.bpPtr       = bpPtr;
+    g_careerCtx.ctHash      = ctHash;
+    g_careerCtx.carMode     = carMode;
+    g_careerCtx.retAddr     = retAddr;
+    g_careerCtx.tick        = GetTickCount();
+    g_careerCtxSeq.store(s + 2, std::memory_order_release);
+}
+
+static bool ReadCareerContext(ActiveCareerContext& out, uint32_t& outSeq) {
+    for (int tries = 0; tries < 4; ++tries) {
+        uint32_t s1 = g_careerCtxSeq.load(std::memory_order_acquire);
+        if (s1 == 0 || (s1 & 1u) != 0) return false;
+        ActiveCareerContext tmp = g_careerCtx;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_careerCtxSeq.load(std::memory_order_acquire) == s1) {
+            out = tmp;
+            outSeq = s1;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void PublishGarageDirect(uint32_t bpPtr, uint32_t pvehArg, uint32_t carMode, uint32_t ctHash) {
     uint32_t s = g_garageDirectSeq.load(std::memory_order_relaxed);
     g_garageDirectSeq.store(s + 1, std::memory_order_release);
@@ -532,6 +579,12 @@ extern "C" void __cdecl OnAttribInstCtor(HookRegs* r) {
     bool capturedDirect = false;
     if (IsValidPtr(r->ebp) && r->ebp > 0x00010400u) {
         uint32_t thisObj = SafeReadU32(r->ebp - 0x32Cu);
+        uint32_t stackDist = (thisObj > r->ebp) ? (thisObj - r->ebp) : (r->ebp - thisObj);
+        // Жёсткий фильтр превью/иконок (0x007EEA54): у иконок thisObj на стеке (dist < 0x10000),
+        // у реальной активной машины — всегда в куче!
+        if (IsValidPtr(thisObj) && stackDist < 0x10000u) {
+            return;
+        }
         if (IsValidPtr(thisObj) && SafeReadU32(thisObj + 0x34u) == pvehArg) {
             uint32_t bpPtr = SafeReadU32(thisObj + 0x2Cu);
             uint32_t mode  = SafeReadU32(thisObj + 0x38u);
@@ -558,18 +611,50 @@ extern "C" void __cdecl OnAttribInstCtor(HookRegs* r) {
     }
 }
 
-// Hook at nfs.exe+133D50 (FECarCareerEntry::BuildBlueprint): ECX = careerEntry, [esp+04]=bpSlot, [esp+08]=Blueprint*!
+// Hook at nfs.exe+133D88 (FECarCareerEntry::BuildBlueprint ПОСЛЕ call 0078A640):
+// EDI = FECarCareerEntry*, ESI = полностью заполненный Blueprint*, [esp+8]=retAddr, [esp+C]=bpSlot!
 extern "C" void __cdecl OnCareerBuildBp(HookRegs* r) {
-    uint32_t entry = r->ecx;
-    uint32_t bpSlot = *reinterpret_cast<const uint32_t*>(r->esp_orig + 0x04);
-    uint32_t bp     = *reinterpret_cast<const uint32_t*>(r->esp_orig + 0x08);
-    if (!IsValidPtr(entry) || !IsValidPtr(bp) || bpSlot > 8u) return;
+    uint32_t entry     = r->edi;
+    uint32_t bp        = r->esi;
+    uint32_t retAddr   = SafeReadU32(r->esp_orig + 0x08u);
+    uint32_t bpSlot    = SafeReadU32(r->esp_orig + 0x0Cu);
+    uint32_t callerRet = IsValidPtr(r->ebp) ? SafeReadU32(r->ebp + 0x04u) : 0u;
+
+    // Отсекаем отрисовку иконок списка (0x007EEA54)
+    if (callerRet == g_nfsBase + 0x3EEA54u) return;
+    if (!IsValidPtr(entry) || !IsValidPtr(bp) || bpSlot > 2u) return;
+
+    uint32_t handle = SafeReadU32(entry);
+    if ((handle & 0xFFFF0000u) != 0x3FFF0000u) return;
+
     uint32_t custRec = entry + 4u + bpSlot * 0x7B4u;
+    uint32_t ctHash  = SafeReadU32(bp);
+    if (ctHash == 0) ctHash = SafeReadU32(entry + 0x17FCu);
+    uint32_t mode = SafeReadU32(bp + 0x2050u);
+    if (mode > 3u) mode = 0u;
+
+    PublishCareerContext(entry, handle, bpSlot, custRec, bp, ctHash, mode, retAddr);
     RecordBpCustRecLink(custRec, bp);
     PushBpRing(bp, custRec, 0u);
-    g_directCustRec = custRec;
-    g_directCustBp  = bp;
-    g_directCustSeq = g_directCustSeq + 1;
+
+    g_directCustRec  = custRec;
+    g_directCustBp   = bp;
+    g_directCustSeq  = g_directCustSeq + 1;
+    g_directBuildBp  = bp;
+    g_directBuildSeq = g_directBuildSeq + 1;
+
+    // Точное определение экрана по адресу возврата (проверено по живому дампу)
+    if (g_inTuningUi == 0) {
+        if (retAddr == g_nfsBase + 0x3E73F2u || retAddr == g_nfsBase + 0x3DA9FFu || retAddr == g_nfsBase + 0x3F04F3u) {
+            g_monCtxMode = CTX_SHOP;
+            g_raceDayActive = 0;
+        } else if (g_raceDayActive != 0) {
+            g_monCtxMode = CTX_RACEDAY_HUB;
+        } else {
+            g_monCtxMode = CTX_GARAGE;
+        }
+    }
+    if (g_hCmdEvent) SetEvent(g_hCmdEvent);
 }
 
 extern "C" void __cdecl OnGarageMain(HookRegs* r) {
@@ -600,8 +685,13 @@ extern "C" void __cdecl OnGarageMain(HookRegs* r) {
     } else if (retAddr == retGarage) {
         g_raceDayActive = 0; g_monIsBot = 0; g_monCtxMode = CTX_GARAGE; allowed = true;
     } else if (retAddr == retCarlot) {
-        // 0x0072EE87 вызывается и в Стайлинге / Тюнинге / Магазине, и в Автосалоне — не сбрасываем BP!
-        g_raceDayActive = 0; g_monIsBot = 0; g_monCtxMode = CTX_CARLOT; allowed = true;
+        // 0x0072EE87 вызывается и в Гараже, и в Магазине, и в Race Day, и в Автосалоне —
+        // обновляем цифры дино, не перетирая активный экран (кроме случая когда нет CareerContext)!
+        g_monIsBot = 0;
+        if (g_careerCtxSeq.load(std::memory_order_acquire) == 0 && g_raceDayActive == 0) {
+            g_monCtxMode = CTX_CARLOT;
+        }
+        allowed = true;
     } else if (g_monIsBot == 0 || (carPtr != 0 && carPtr == g_playerCarPtr)) {
         g_monIsBot = 0;
         if (g_raceDayActive != 0 && g_monCtxMode != CTX_RACEDAY_HUB) g_monCtxMode = CTX_RACEDAY_PLAY;
@@ -914,12 +1004,12 @@ static bool InstallAllHooks() {
     e.callRel(g_nfsBase + 0x2380u);
     e.jmpRel(g_nfsBase + 0x1A4BE6u);
 
-    // 13. Hook nfs.exe+133D50 (5B: push esi; mov esi, [esp+0C]) — FECarCareerEntry::BuildBlueprint!
+    // 13. Hook nfs.exe+133D88 (7B: mov ecx, esi; call 00755040) — ПОСЛЕ заполнения Blueprint из CustRec!
     uint32_t st13 = e.curAddr();
     e.emitCallHandler(reinterpret_cast<void*>(&OnCareerBuildBp));
-    const uint8_t orig13[5] = { 0x56, 0x8B, 0x74, 0x24, 0x0C };
-    e.raw(orig13, 5);
-    e.jmpRel(g_nfsBase + 0x133D55u);
+    e.b(0x8B); e.b(0xCE);                 // mov ecx, esi
+    e.callRel(g_nfsBase + 0x355040u);     // call 00755040
+    e.jmpRel(g_nfsBase + 0x133D8Fu);
 
     bool ok = true;
     ok = ok && InstallPatchJump(g_hooks[0],  g_nfsBase + 0x2851B0u, st1,  5);
@@ -934,7 +1024,7 @@ static bool InstallAllHooks() {
     ok = ok && InstallPatchJump(g_hooks[9],  g_nfsBase + 0x38643Du, st10, 6);
     ok = ok && InstallPatchJump(g_hooks[10], g_nfsBase + 0x175F70u, st11, 5);
     ok = ok && InstallPatchJump(g_hooks[11], g_nfsBase + 0x1A4BE1u, st12, 5);
-    ok = ok && InstallPatchJump(g_hooks[12], g_nfsBase + 0x133D50u, st13, 5);
+    ok = ok && InstallPatchJump(g_hooks[12], g_nfsBase + 0x133D88u, st13, 7);
     if (!ok) RestoreAllHooks();
     return ok;
 }
@@ -999,6 +1089,8 @@ struct WorkerState {
 
     std::string activeBaseHash, activeCanonHash, activeVarHash;
     uint32_t activeMode = 0, tuningMapSeqAtCarSwitch = 0, lastCatalogKeyHash = 0;
+    uint32_t activeCareerEntry = 0;
+    uint32_t activeBpSlot = 0xFFFFFFFFu;
 
     std::unordered_map<std::string, std::unordered_map<uint32_t, SliderBound>> boundsCacheByKey;
     std::unordered_map<uint32_t, SliderBound> curBounds;
@@ -2366,6 +2458,9 @@ static void HandleCommand(
         bool validBp = IsValidPtr(activeBp) && IsValidBlueprint(activeBp);
         uint32_t curCarType0 = validBp ? SafeReadU32(activeBp) : 0u;
         if (validBp && curCarType0 != 0) {
+            if (IsValidPtr(g_ws.activeCustRecAddr) && IsLiveCustRec(g_ws.activeCustRecAddr, 0)) {
+                addCrTarget(g_ws.activeCustRecAddr);
+            }
             uint32_t directCr = LookupCustRecForBp(activeBp);
             if (IsValidPtr(directCr) && IsLiveCustRec(directCr, curCarType0)) {
                 addCrTarget(directCr);
@@ -2675,8 +2770,12 @@ static void HandleCommand(
         std::memcpy(g_mtJob.partVerifiedRearDb, verifiedRearPart, 16);
 
         // Добавляем только подтверждённые записи карьеры и только живые Blueprint того же ctHash + mode
+        if (IsValidPtr(g_ws.activeCustRecAddr) && IsLiveCustRec(g_ws.activeCustRecAddr, 0)) {
+            g_mtJob.crTargets[g_mtJob.crTargetCount++] = g_ws.activeCustRecAddr;
+        }
         uint32_t directCr = LookupCustRecForBp(primaryBp);
-        if (IsValidPtr(directCr) && IsLiveCustRec(directCr, bpCarType0)) {
+        if (IsValidPtr(directCr) && IsLiveCustRec(directCr, bpCarType0) &&
+            (g_mtJob.crTargetCount == 0 || g_mtJob.crTargets[0] != directCr)) {
             g_mtJob.crTargets[g_mtJob.crTargetCount++] = directCr;
         }
         for (uint32_t cr : targetCrs) {
@@ -2769,7 +2868,20 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             EnsureVltIndexed(haveSnap ? localSnap.pvehCollPtr : 0u);
         }
 
-        // Читаем консистентную четвёрку (bpPtr, pvehArg, carMode, ctHash) из гаражного хука 00575F70
+        // Читаем корень владения (careerEntry, bpSlot, custRec, bpPtr, ctHash, carMode) из 0x00533D88
+        ActiveCareerContext careerCtx = {};
+        uint32_t careerSeq = 0;
+        bool hasCareerCtx = ReadCareerContext(careerCtx, careerSeq) &&
+                            IsValidPtr(careerCtx.custRec) &&
+                            IsLiveCustRec(careerCtx.custRec, 0);
+        if (hasCareerCtx) {
+            if (IsValidBlueprint(careerCtx.bpPtr)) {
+                if (g_ws.vltReady) RegisterBp(careerCtx.bpPtr, 0, g_bpRingSeq + 1, true);
+                RegisterCustRec(careerCtx.custRec, careerCtx.bpPtr, careerSeq);
+            }
+        }
+
+        // Читаем консистентную четвёрку (bpPtr, pvehArg, carMode, ctHash) из кучного thisObj в 00575F70
         GarageDirectCarState directCar = {};
         uint32_t directSeq = 0;
         bool hasDirectCar = ReadGarageDirect(directCar, directSeq) &&
@@ -2841,10 +2953,18 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             auto itPv = g_ws.pvHashToCarHash.find(canonHash);
             if (itPv != g_ws.pvHashToCarHash.end()) canonHash = itPv->second;
         }
-        bool carOrModeChanged = (!canonHash.empty() && (canonHash != g_ws.activeCanonHash || localSnap.carMode != g_ws.activeMode));
+        bool careerInstanceChanged = hasCareerCtx &&
+            (careerCtx.careerEntry != g_ws.activeCareerEntry || careerCtx.bpSlot != g_ws.activeBpSlot);
+        bool carOrModeChanged = careerInstanceChanged ||
+            (!canonHash.empty() && (canonHash != g_ws.activeCanonHash || localSnap.carMode != g_ws.activeMode));
         if (carOrModeChanged) {
-            g_ws.activeBaseHash = baseHash; g_ws.activeCanonHash = canonHash; g_ws.activeVarHash = varHash;
-            g_ws.activeMode = localSnap.carMode; g_ws.pinnedBpAddr = 0; g_ws.activeBpAddr = 0;
+            if (hasCareerCtx) {
+                g_ws.activeCareerEntry = careerCtx.careerEntry;
+                g_ws.activeBpSlot      = careerCtx.bpSlot;
+            }
+            if (!baseHash.empty()) { g_ws.activeBaseHash = baseHash; g_ws.activeCanonHash = canonHash; g_ws.activeVarHash = varHash; }
+            g_ws.activeMode = hasCareerCtx ? careerCtx.carMode : localSnap.carMode;
+            g_ws.pinnedBpAddr = 0; g_ws.activeBpAddr = 0;
             g_ws.curBounds.clear(); g_ws.hasLiveBounds = false; g_ws.lastBoundsTdPtr = 0; g_ws.curPartsSig.clear();
             g_ws.tuningMapSeqAtCarSwitch = g_tuningMapSeq;
             AcquireSRWLockExclusive(&g_stateLock);
@@ -2871,8 +2991,8 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             g_ws.lastCtxModeSeen = g_monCtxMode;
             g_ws.lastInTuningUiSeen = inTuningUi;
             g_ws.lastActiveActivityTick = now;
-            if (!g_ws.activeCanonHash.empty() && !hasDirectCar) {
-                // Если нет прямого Blueprint* из гаражного хука, ловим рабочую копию сканом
+            if (!g_ws.activeCanonHash.empty() && !hasCareerCtx && !hasDirectCar) {
+                // Запасной путь только если нет ни CareerContext, ни GarageDirect
                 ScanHeapForBlueprints(false);
             }
         }
@@ -2920,8 +3040,22 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             }
         }
 
-        // 2. В Гараже / Магазине / Стайлинге используем точный Blueprint* из [EBP-0x32C]+0x2C напрямую
-        //    (без 5-секундного таймаута и с автообучением unknown carType -> activeCanonHash).
+        // 1b. Корень владения ActiveCareerContext (0x00533D88): работает в Гараже, Магазине, Стайлинге и Race Day Хабе!
+        if (activeBp == 0 && hasCareerCtx && g_ws.pinnedBpAddr == 0 && IsValidBlueprint(careerCtx.bpPtr)) {
+            uint32_t cType = GetBpCarTypeId(careerCtx.bpPtr);
+            if (cType > 0 && !g_ws.activeCanonHash.empty()) {
+                if (g_ws.knownHashByType.find(cType) == g_ws.knownHashByType.end()) {
+                    g_ws.knownHashByType[cType] = g_ws.activeCanonHash;
+                    g_ws.knownTypeByHash[g_ws.activeCanonHash] = cType;
+                }
+            }
+            activeBp = careerCtx.bpPtr;
+            candCount = 1;
+            candIdx = 0;
+            bpSourceLabel = "CareerRoot";
+        }
+
+        // 2. Запасной прямой путь: кучный thisObj из [EBP-0x32C]+0x2C в 0x00575F70
         bool canUseDirectBp = (activeBp == 0) && hasDirectCar && (g_ws.pinnedBpAddr == 0) &&
                               (g_monCtxMode == CTX_GARAGE || g_monCtxMode == CTX_TUNING_UI ||
                                g_monCtxMode == CTX_CARLOT || g_monCtxMode == CTX_SHOP);
@@ -3109,7 +3243,11 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         };
         uint32_t bestCr = 0, bestCrSeq = 0;
         uint32_t matchCrCnt = (activeBp != 0) ? countMatchedCrs(bestCr, bestCrSeq) : 0u;
-        if (activeBp != 0 && matchCrCnt == 0) {
+        if (hasCareerCtx && IsLiveCustRec(careerCtx.custRec, 0)) {
+            bestCr = careerCtx.custRec;
+            if (matchCrCnt == 0) matchCrCnt = 1;
+        }
+        if (activeBp != 0 && matchCrCnt == 0 && !hasCareerCtx) {
             if (ScanHeapForCustRecs(activeBp, false) > 0) {
                 matchCrCnt = countMatchedCrs(bestCr, bestCrSeq);
             }
