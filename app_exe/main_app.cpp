@@ -907,77 +907,130 @@ static void PaintTabTuning(HDC hdc, int x0, int y0, int W, int H) {
 }
 
 static void PaintTabEdit(HDC hdc, int x0, int y0, int W, int H) {
-    // Unified "Редактирование": 10-slot table + direct part selector/installer + phys/brand match lists
-    const int colW[6] = { 126, 62, 232, 82, 152, W - 24 - (126 + 62 + 232 + 82 + 152) };
-    const char* colT[6] = { "Категория", "Выбор", "Этап — Бренд", "phys key", "Совпадает phys", "Только brandHash" };
-    int xC[7] = { x0 + 12 };
-    for (int i = 0; i < 6; ++i) xC[i + 1] = xC[i] + colW[i];
+    // Верх: [Слева: 10 слотов Перфоманс / Визуал] | [Справа: Каталог вариантов]
+    int leftX1 = x0 + 12, leftX2 = x0 + 308;
+    int rightX1 = leftX2 + 8, rightX2 = x0 + W - 12;
+    int topY = y0 + 6, topBotY = y0 + 266;
 
-    int yHdr = y0 + 8, hdrH = 20;
-    DrawBox(hdc, xC[0], yHdr, xC[6], yHdr + hdrH, Col::HEADER_BG, Col::BORDER);
-    for (int i = 0; i < 6; ++i) {
-        DrawTextUtf8(hdc, xC[i] + 6, yHdr + 4, colT[i], g_app.fnt8B, Col::TITLE);
-        if (i > 0) DrawLine(hdc, xC[i], yHdr, xC[i], yHdr + hdrH, Col::GRID);
-    }
+    // 1. Левая панель: 10 слотов (Перфоманс 0..6 и Визуал/Аэро 7..9)
+    DrawBox(hdc, leftX1, topY, leftX2, topBotY, Col::BG, Col::BORDER);
+    DrawBox(hdc, leftX1, topY, leftX2, topY + 18, Col::ROW_B, Col::BORDER);
+    DrawTextUtf8(hdc, leftX1 + 8, topY + 3, "ПЕРФОМАНС", g_app.fnt7B, Col::SLIDER_POS);
 
-    int yRow = yHdr + hdrH, rowH = 17;
+    int ySlot = topY + 20;
     for (int r = 0; r < NUM_INSPECT_SLOTS; ++r) {
+        if (r == 7) {
+            DrawBox(hdc, leftX1, ySlot + 1, leftX2, ySlot + 19, Col::ROW_B, Col::BORDER);
+            DrawTextUtf8(hdc, leftX1 + 8, ySlot + 4, "ВИЗУАЛ / АЭРО", g_app.fnt7B, Col::SLIDER_ACC);
+            ySlot += 21;
+        }
         const DetailRowView& it = g_app.detailRows[r];
         bool isSel = (r == g_app.selectedDetailRow);
-        DrawBox(hdc, xC[0], yRow, xC[6], yRow + rowH,
+        DrawBox(hdc, leftX1 + 2, ySlot, leftX2 - 2, ySlot + 20,
                 isSel ? Col::ROW_SEL : ((r % 2 == 0) ? Col::ROW_A : Col::ROW_B),
                 isSel ? Col::NUM : Col::GRID);
-        for (int i = 1; i < 6; ++i) DrawLine(hdc, xC[i], yRow, xC[i], yRow + rowH, Col::GRID);
-
-        DrawTextUtf8(hdc, xC[0] + 6, yRow + 2, it.name, isSel ? g_app.fnt8B : g_app.fnt8,
-                     (r >= 7) ? Col::SCULPT_VAL : Col::TEXT);
-
-        bool pending = isSel && g_app.browseIdx >= 0 && (uint32_t)g_app.browseIdx != it.idx;
-        char iBuf[24]; std::snprintf(iBuf, sizeof(iBuf), pending ? "%u/%u*" : "%u/%u", it.viewIdx, it.mCount);
-        DrawTextUtf8(hdc, xC[1] + 6, yRow + 2, iBuf, pending ? g_app.fnt8B : g_app.fnt8,
-                     pending ? Col::SLIDER_ACC : (it.viewIdx > 0 ? Col::TEXT : Col::DIM));
-
-        COLORREF lblCol = (it.viewIdx > 0) ? Col::SCULPT_VAL : Col::DIM;
-        DrawStageBrandText(hdc, xC[2] + 6, yRow + 2, it.stageName + " — ", it.brandName, "", it.isRawBrand, it.viewIdx > 0, lblCol, xC[3] - 4);
-        DrawTextUtf8(hdc, xC[3] + 6, yRow + 2, it.hasPhys ? it.physHex : "—", g_app.fnt8, it.hasPhys ? Col::NUM : Col::DIM);
-
-        size_t nSame = it.samePhys.size(), nDiff = it.diffPhys.size();
-        std::string sSame = (nSame > 0) ? (std::to_string(nSame) + " др. авто") : "уникально";
-        std::string sDiff = (nDiff > 0) ? (std::to_string(nDiff) + " др. авто (≠phys)") : "—";
-        DrawTextUtf8(hdc, xC[4] + 6, yRow + 2, sSame, nSame > 0 ? g_app.fnt8B : g_app.fnt8, nSame > 0 ? Col::SLIDER_POS : Col::DIM);
-        DrawTextUtf8(hdc, xC[5] + 6, yRow + 2, sDiff, nDiff > 0 ? g_app.fnt8B : g_app.fnt8, nDiff > 0 ? Col::SLIDER_ACC : Col::DIM);
-        yRow += rowH;
+        DrawTextUtf8(hdc, leftX1 + 8, ySlot + 3, it.name, isSel ? g_app.fnt8B : g_app.fnt8, Col::TEXT);
+        std::string stTxt = it.stageName + " (" + std::to_string(it.idx) + "/" + std::to_string(it.mCount) + ")";
+        DrawClippedUtf8(hdc, leftX1 + 118, ySlot + 3, leftX2 - 6, ySlot + 18, stTxt,
+                        it.idx > 0 ? g_app.fnt8B : g_app.fnt8, it.idx > 0 ? Col::SCULPT_VAL : Col::DIM);
+        ySlot += 22;
     }
 
-    // Selected slot control bar: [◄] [Установить] [►]
-    int yBar = yRow + 6, barH = 26;
-    DrawBox(hdc, x0 + 12, yBar, x0 + W - 12, yBar + barH, Col::HEADER_BG, Col::BORDER);
+    // 2. Правая панель: кликабельный каталог вариантов выбранного слота
     const DetailRowView& sel = g_app.detailRows[g_app.selectedDetailRow];
-    bool inRace  = (g_app.shmCopy.ctxMode == CTX_RACEDAY_PLAY);
-    bool canInst = (g_app.bridge.isConnected() && g_app.shmCopy.activeBpAddr != 0 && !inRace && sel.mCount > 0);
-    bool isPend  = (g_app.browseIdx >= 0 && (uint32_t)g_app.browseIdx != sel.idx);
-    COLORREF instCol = (!canInst) ? Col::DIM : (isPend ? Col::SLIDER_POS : Col::NUM);
+    const ShmInspectSlotCatalog& sc = g_app.shmCopy.inspectSlots[g_app.selectedDetailRow];
+    std::string canonH = ProStreetMeta::canonicalCarHash(g_app.shmCopy.baseHash);
+    bool hasLiveCat = (std::strcmp(g_app.shmCopy.catalogCarHash, canonH.c_str()) == 0) && (sc.meta.w1 != 0) && (sc.meta.mCount > 0);
+    int totalItems = (int)sel.mCount;
+    int selectedTarget = (g_app.browseIdx >= 0 && g_app.browseIdx < totalItems) ? g_app.browseIdx : (int)sel.idx;
 
-    DrawButton(hdc, BTN_PART_PREV,    x0 + W - 172, yBar + 3, x0 + W - 144, yBar + barH - 3, "◄");
-    DrawButton(hdc, BTN_PART_INSTALL, x0 + W - 140, yBar + 3, x0 + W - 46,  yBar + barH - 3,
-               inRace ? "В заезде" : "Установить", instCol, canInst ? Col::TEXT : Col::DIM, g_app.fnt8B);
-    DrawButton(hdc, BTN_PART_NEXT,    x0 + W - 42,  yBar + 3, x0 + W - 16,  yBar + barH - 3, "►");
+    DrawBox(hdc, rightX1, topY, rightX2, topBotY, Col::BG, Col::BORDER);
+    DrawBox(hdc, rightX1, topY, rightX2, topY + 20, Col::ROW_B, Col::BORDER);
+    char rHdr[128];
+    std::snprintf(rHdr, sizeof(rHdr), "Каталог: %s (%d шт.) — кликни для выбора и совпадений", sel.name.c_str(), totalItems);
+    DrawClippedUtf8(hdc, rightX1 + 8, topY + 3, rightX2 - 60, topY + 18, rHdr, g_app.fnt8B, Col::NUM);
+
+    const int visRows = 11;
+    g_app.scrollInstallList = std::max(0, std::min(g_app.scrollInstallList, std::max(0, totalItems - visRows)));
+    if (totalItems > visRows) {
+        DrawButton(hdc, BTN_INST_LIST_UP, rightX2 - 54, topY + 1, rightX2 - 30, topY + 19, "▲", Col::BORDER, g_app.scrollInstallList > 0 ? Col::TEXT : Col::DIM, g_app.fnt7B);
+        DrawButton(hdc, BTN_INST_LIST_DN, rightX2 - 27, topY + 1, rightX2 - 4,  topY + 19, "▼", Col::BORDER, (g_app.scrollInstallList + visRows < totalItems) ? Col::TEXT : Col::DIM, g_app.fnt7B);
+    }
+
+    int yItem = topY + 23;
+    if (totalItems == 0) {
+        DrawTextUtf8(hdc, rightX1 + 10, yItem + 8, "Нет данных каталога для этого слота", g_app.fnt8, Col::DIM);
+    } else {
+        const ProfileCarEntry* dbCar = g_app.dbs.getProfileCar(g_app.shmCopy.baseHash);
+        const ProfileSlotData* dbSlot = nullptr;
+        if (dbCar) {
+            auto its = dbCar->slots.find(sel.key);
+            if (its != dbCar->slots.end()) dbSlot = &its->second;
+        }
+        for (int k = g_app.scrollInstallList; k < std::min(totalItems, g_app.scrollInstallList + visRows); ++k) {
+            bool isInstalled = ((uint32_t)k == sel.idx);
+            bool isChosen    = (k == selectedTarget);
+            COLORREF bg = isChosen ? Col::ROW_SEL : ((k % 2 == 0) ? Col::ROW_A : Col::ROW_B);
+            COLORREF bd = isChosen ? Col::SLIDER_ACC : (isInstalled ? Col::SLIDER_POS : Col::GRID);
+            DrawBox(hdc, rightX1 + 3, yItem, rightX2 - 3, yItem + 20, bg, bd);
+
+            std::string stN = "—", brN = "—", phN = "—";
+            bool rawBr = false;
+            if (hasLiveCat && k < MAX_PART_ITEMS) {
+                const ShmPartItem& pi = sc.items[k];
+                auto dec = ProStreetMeta::decodeStageAndBrand(
+                    sel.slotNum, (uint32_t)k, sel.mCount,
+                    pi.hasMeta3EF != 0, pi.exactStage, pi.cfgInStage, pi.brandHash, &g_app.dbs.profBrandNames
+                );
+                stN = dec.stageName; brN = dec.brandName; rawBr = dec.isRawBrand;
+                if (pi.hasPhys) phN = ProStreetMeta::toHex8(pi.physKey);
+            } else if (dbSlot) {
+                auto iti = dbSlot->items.find(k);
+                if (iti != dbSlot->items.end()) {
+                    stN = iti->second.stage; brN = iti->second.brand;
+                    rawBr = ProStreetMeta::isRawHex8(brN);
+                    if (!iti->second.phys.empty()) phN = iti->second.phys;
+                }
+            }
+
+            char idxStr[16]; std::snprintf(idxStr, sizeof(idxStr), "#%02d", k);
+            DrawTextUtf8(hdc, rightX1 + 8, yItem + 3, idxStr, g_app.fnt8B, isChosen ? Col::SLIDER_ACC : Col::DIM);
+            if (isInstalled) {
+                DrawTextUtf8(hdc, rightX1 + 36, yItem + 3, "[УСТ]", g_app.fnt7B, Col::SLIDER_POS);
+            }
+            DrawStageBrandText(hdc, rightX1 + 76, yItem + 3, stN + " — ", brN, "", rawBr, isChosen || isInstalled,
+                               isInstalled ? Col::SLIDER_POS : Col::TEXT, rightX2 - 92);
+            DrawTextUtf8(hdc, rightX2 - 86, yItem + 3, phN, g_app.fnt8, (phN != "—") ? Col::NUM : Col::DIM);
+            yItem += 21;
+        }
+    }
+
+    // 3. Средняя полоса: выбранная деталь + кнопка [Установить]
+    int yBar = topBotY + 5, barH = 26;
+    DrawBox(hdc, x0 + 12, yBar, x0 + W - 12, yBar + barH, Col::HEADER_BG, Col::BORDER);
+    bool inRace   = (g_app.shmCopy.ctxMode == CTX_RACEDAY_PLAY);
+    bool canInst  = (g_app.bridge.isConnected() && g_app.shmCopy.activeBpAddr != 0 && !inRace && totalItems > 0 && selectedTarget >= 0 && selectedTarget < totalItems);
+    bool isChanged = (selectedTarget != (int)sel.idx);
 
     char preH[128], sufH[128];
     std::snprintf(preH, sizeof(preH), "%s: %s — ", sel.name.c_str(), sel.stageName.c_str());
-    if (isPend)
-        std::snprintf(sufH, sizeof(sufH), " (выбор %u / уст. %u из %u)  |  phys=%s", sel.viewIdx, sel.idx, sel.mCount, sel.hasPhys ? sel.physHex.c_str() : "—");
-    else
-        std::snprintf(sufH, sizeof(sufH), " (уст. %u/%u)  |  phys=%s", sel.idx, sel.mCount, sel.hasPhys ? sel.physHex.c_str() : "—");
-    DrawStageBrandText(hdc, x0 + 18, yBar + 6, preH, sel.brandName, sufH, sel.isRawBrand, true, Col::NUM, x0 + W - 180);
+    std::snprintf(sufH, sizeof(sufH), "  |  phys=%s  |  brand=%s",
+                  sel.hasPhys ? sel.physHex.c_str() : "—",
+                  !sel.brandHash.empty() ? sel.brandHash.c_str() : "—");
+    DrawStageBrandText(hdc, x0 + 18, yBar + 6, preH, sel.brandName, sufH, sel.isRawBrand, true, Col::NUM, x0 + W - 216);
 
-    // Bottom split: Spacious scrollable phys key & brandHash match lists (11 rows visible each)
-    int yBox = yBar + barH + 6, yEnd = y0 + H - 8, mid = x0 + W / 2;
-    const int pageRows = std::max(8, (yEnd - (yBox + 26)) / 17);
+    DrawButton(hdc, BTN_PART_INSTALL, x0 + W - 208, yBar + 2, x0 + W - 15, yBar + barH - 2,
+               inRace ? "Недоступно в заезде" : (isChanged ? "Установить выбранную деталь" : "Переустановить текущую"),
+               canInst ? (isChanged ? Col::SLIDER_POS : Col::NUM) : Col::DIM,
+               canInst ? Col::TEXT : Col::DIM, g_app.fnt8B);
 
-    // Left: Same phys key
+    // 4. Нижняя часть: два прокручиваемых списка совпадений для выбранной детали
+    int yBox = yBar + barH + 5, yEnd = y0 + H - 6, mid = x0 + W / 2;
+    const int pageRows = std::max(6, (yEnd - (yBox + 24)) / 16);
+
+    // Слева: совпадает phys key
     DrawBox(hdc, x0 + 12, yBox, mid - 4, yEnd, Col::BG, Col::BORDER);
-    DrawBox(hdc, x0 + 12, yBox, mid - 4, yBox + 22, Col::ROW_B, Col::BORDER);
+    DrawBox(hdc, x0 + 12, yBox, mid - 4, yBox + 20, Col::ROW_B, Col::BORDER);
     int nSame = (int)sel.samePhys.size();
     g_app.scrollSame = std::max(0, std::min(g_app.scrollSame, std::max(0, nSame - pageRows)));
     char hSame[96];
@@ -985,12 +1038,12 @@ static void PaintTabEdit(HDC hdc, int x0, int y0, int W, int H) {
         std::snprintf(hSame, sizeof(hSame), "Совпадает phys key (%d авто) [%d–%d]", nSame, g_app.scrollSame + 1, std::min(nSame, g_app.scrollSame + pageRows));
     else
         std::snprintf(hSame, sizeof(hSame), "Совпадает phys key (%d авто)", nSame);
-    DrawTextUtf8(hdc, x0 + 18, yBox + 4, hSame, g_app.fnt8B, Col::SLIDER_POS);
+    DrawTextUtf8(hdc, x0 + 18, yBox + 3, hSame, g_app.fnt8B, Col::SLIDER_POS);
     if (nSame > pageRows) {
-        DrawButton(hdc, BTN_SAME_UP, mid - 54, yBox + 2, mid - 32, yBox + 20, "▲", Col::BORDER, g_app.scrollSame > 0 ? Col::TEXT : Col::DIM, g_app.fnt7B);
-        DrawButton(hdc, BTN_SAME_DN, mid - 29, yBox + 2, mid - 7,  yBox + 20, "▼", Col::BORDER, (g_app.scrollSame + pageRows < nSame) ? Col::TEXT : Col::DIM, g_app.fnt7B);
+        DrawButton(hdc, BTN_SAME_UP, mid - 54, yBox + 1, mid - 32, yBox + 19, "▲", Col::BORDER, g_app.scrollSame > 0 ? Col::TEXT : Col::DIM, g_app.fnt7B);
+        DrawButton(hdc, BTN_SAME_DN, mid - 29, yBox + 1, mid - 7,  yBox + 19, "▼", Col::BORDER, (g_app.scrollSame + pageRows < nSame) ? Col::TEXT : Col::DIM, g_app.fnt7B);
     }
-    int yL = yBox + 26;
+    int yL = yBox + 24;
     if (nSame == 0) {
         DrawTextUtf8(hdc, x0 + 18, yL, "У других авто такой же phys key не найден", g_app.fnt8, Col::DIM);
     } else {
@@ -999,13 +1052,13 @@ static void PaintTabEdit(HDC hdc, int x0, int y0, int W, int H) {
             std::string pre = std::to_string(i + 1) + ". " + m.carName + " — " + m.stage + " — ";
             std::string suf = (m.cnt > 1) ? (" (" + std::to_string(m.cnt) + "x)") : "";
             DrawStageBrandText(hdc, x0 + 18, yL, pre, m.brand, suf, m.isRawBrand, false, Col::TEXT, mid - 10);
-            yL += 17;
+            yL += 16;
         }
     }
 
-    // Right: Same brandHash, different phys key
+    // Справа: только brandHash, ≠ phys
     DrawBox(hdc, mid + 4, yBox, x0 + W - 12, yEnd, Col::BG, Col::BORDER);
-    DrawBox(hdc, mid + 4, yBox, x0 + W - 12, yBox + 22, Col::ROW_B, Col::BORDER);
+    DrawBox(hdc, mid + 4, yBox, x0 + W - 12, yBox + 20, Col::ROW_B, Col::BORDER);
     int nDiff = (int)sel.diffPhys.size();
     g_app.scrollDiff = std::max(0, std::min(g_app.scrollDiff, std::max(0, nDiff - pageRows)));
     char hDiff[96];
@@ -1013,20 +1066,20 @@ static void PaintTabEdit(HDC hdc, int x0, int y0, int W, int H) {
         std::snprintf(hDiff, sizeof(hDiff), "Только brandHash, ≠ phys (%d) [%d–%d]", nDiff, g_app.scrollDiff + 1, std::min(nDiff, g_app.scrollDiff + pageRows));
     else
         std::snprintf(hDiff, sizeof(hDiff), "Только brandHash, ≠ phys (%d авто)", nDiff);
-    DrawTextUtf8(hdc, mid + 10, yBox + 4, hDiff, g_app.fnt8B, Col::SLIDER_ACC);
+    DrawTextUtf8(hdc, mid + 10, yBox + 3, hDiff, g_app.fnt8B, Col::SLIDER_ACC);
     if (nDiff > pageRows) {
-        DrawButton(hdc, BTN_DIFF_UP, x0 + W - 62, yBox + 2, x0 + W - 40, yBox + 20, "▲", Col::BORDER, g_app.scrollDiff > 0 ? Col::TEXT : Col::DIM, g_app.fnt7B);
-        DrawButton(hdc, BTN_DIFF_DN, x0 + W - 37, yBox + 2, x0 + W - 16, yBox + 20, "▼", Col::BORDER, (g_app.scrollDiff + pageRows < nDiff) ? Col::TEXT : Col::DIM, g_app.fnt7B);
+        DrawButton(hdc, BTN_DIFF_UP, x0 + W - 62, yBox + 1, x0 + W - 40, yBox + 19, "▲", Col::BORDER, g_app.scrollDiff > 0 ? Col::TEXT : Col::DIM, g_app.fnt7B);
+        DrawButton(hdc, BTN_DIFF_DN, x0 + W - 37, yBox + 1, x0 + W - 16, yBox + 19, "▼", Col::BORDER, (g_app.scrollDiff + pageRows < nDiff) ? Col::TEXT : Col::DIM, g_app.fnt7B);
     }
-    int yR = yBox + 26;
+    int yR = yBox + 24;
     if (nDiff == 0) {
         DrawTextUtf8(hdc, mid + 10, yR, "Расхождений (тот же этап+бренд, другой phys) нет", g_app.fnt8, Col::DIM);
     } else {
         for (int i = g_app.scrollDiff; i < std::min(nDiff, g_app.scrollDiff + pageRows); ++i) {
             const auto& m = sel.diffPhys[i];
             std::string ln = std::to_string(i + 1) + ". " + m.carName + "  [phys=" + m.phys + "]";
-            DrawClippedUtf8(hdc, mid + 10, yR, x0 + W - 16, yR + 17, ln, g_app.fnt8, Col::SCULPT_VAL);
-            yR += 17;
+            DrawClippedUtf8(hdc, mid + 10, yR, x0 + W - 16, yR + 16, ln, g_app.fnt8, Col::SCULPT_VAL);
+            yR += 16;
         }
     }
 }
@@ -1684,16 +1737,42 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
             }
 
-            // Tab 2 (Редактирование): 10-row slot table (bodyY = 455+26 = 481, tableTop = 481+8+20 = 509, rowH = 17)
+            // Tab 2 (Редактирование): слева 10 слотов (Перфоманс / Визуал), справа каталог (11 строк)
             if (!isRight && g_app.activeTab == 2) {
-                int tableTop = 455 + 26 + 8 + 20;
-                if (x >= 20 && x <= WIN_W - 20 && y >= tableTop && y < tableTop + NUM_INSPECT_SLOTS * 17) {
-                    g_app.selectedDetailRow = (y - tableTop) / 17;
-                    g_app.browseIdx = -1;
-                    g_app.scrollSame = g_app.scrollDiff = 0;
-                    g_app.rebuildDetailRows();
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
+                int bodyY = 455 + 26;
+                int topY = bodyY + 6;
+                // Левая панель слотов (x: 20..316)
+                if (x >= 20 && x <= 316) {
+                    int ySlot = topY + 20;
+                    for (int r = 0; r < NUM_INSPECT_SLOTS; ++r) {
+                        if (r == 7) ySlot += 21;
+                        if (y >= ySlot && y < ySlot + 20) {
+                            g_app.selectedDetailRow = r;
+                            g_app.browseIdx = -1;
+                            g_app.scrollInstallList = 0;
+                            g_app.scrollSame = g_app.scrollDiff = 0;
+                            g_app.rebuildDetailRows();
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return 0;
+                        }
+                        ySlot += 22;
+                    }
+                }
+                // Правая панель каталога (x: 324..WIN_W-20)
+                if (x >= 324 && x <= WIN_W - 20) {
+                    int yItem = topY + 23;
+                    const DetailRowView& sel = g_app.detailRows[g_app.selectedDetailRow];
+                    int totalItems = (int)sel.mCount;
+                    for (int k = g_app.scrollInstallList; k < std::min(totalItems, g_app.scrollInstallList + 11); ++k) {
+                        if (y >= yItem && y < yItem + 20) {
+                            g_app.browseIdx = k;
+                            g_app.scrollSame = g_app.scrollDiff = 0;
+                            g_app.rebuildDetailRows();
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                            return 0;
+                        }
+                        yItem += 21;
+                    }
                 }
             }
             return 0;
@@ -1732,7 +1811,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
             } else if (g_app.activeTab == 2) {
                 int step = (delta > 0) ? -2 : 2;
-                if (pt.y >= 710) {
+                int bodyY = 455 + 26;
+                if (pt.y >= bodyY + 6 && pt.y <= bodyY + 266 && pt.x >= 324) {
+                    g_app.scrollInstallList = std::max(0, g_app.scrollInstallList + step);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (pt.y >= bodyY + 302) {
                     if (pt.x < WIN_W / 2) g_app.scrollSame = std::max(0, g_app.scrollSame + step);
                     else                  g_app.scrollDiff = std::max(0, g_app.scrollDiff + step);
                     InvalidateRect(hwnd, nullptr, FALSE);
