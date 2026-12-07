@@ -778,13 +778,14 @@ extern "C" void __cdecl OnGarageMain(HookRegs* r) {
     } else if (retAddr == retGarage) {
         g_raceDayActive = 0; g_monIsBot = 0; g_monCtxMode = CTX_GARAGE; allowed = true;
     } else if (retAddr == retCarlot) {
-        // 0x0072EE87 вызывается и в Гараже, и в Магазине, и в Race Day, и в Автосалоне —
-        // обновляем цифры дино, не перетирая активный экран (кроме случая когда нет CareerContext)!
-        g_monIsBot = 0;
-        if (g_careerCtxSeq.load(std::memory_order_acquire) == 0 && g_raceDayActive == 0) {
-            g_monCtxMode = CTX_CARLOT;
+        // 0x0072EE87 в Race Day вызывается при спавне ботов/стоковых превью на сетке — не перетираем авто игрока!
+        if (g_raceDayActive == 0) {
+            g_monIsBot = 0;
+            if (g_careerCtxSeq.load(std::memory_order_acquire) == 0) {
+                g_monCtxMode = CTX_CARLOT;
+            }
+            allowed = true;
         }
-        allowed = true;
     } else if (g_monIsBot == 0 || (carPtr != 0 && carPtr == g_playerCarPtr)) {
         g_monIsBot = 0;
         if (g_raceDayActive != 0 && g_monCtxMode != CTX_RACEDAY_HUB) g_monCtxMode = CTX_RACEDAY_PLAY;
@@ -1948,8 +1949,11 @@ static bool SafeCalcRatingBounds(uint32_t pvehArg, uint32_t mode, float& outVMin
             g_callThis2(g_nfsBase + 0x32F200u, ratingBuf,
                         reinterpret_cast<uint32_t>(attribInst),
                         reinterpret_cast<uint32_t>(&modeVal));
-            float vmin = *reinterpret_cast<const float*>(ratingBuf + 0x238u + modeVal * 4u);
-            float vmax = *reinterpret_cast<const float*>(ratingBuf + 0x3B4u + modeVal * 4u);
+            // Индекс esi из 0x00684120: Grip=0x24, Drift=0x25, Drag=0x26, Speed=0x28
+            static constexpr uint32_t kEsiByMode[4] = { 0x24u, 0x25u, 0x26u, 0x28u };
+            uint32_t esiIdx = kEsiByMode[modeVal];
+            float vmin = *reinterpret_cast<const float*>(ratingBuf + 0x238u + esiIdx * 4u);
+            float vmax = *reinterpret_cast<const float*>(ratingBuf + 0x3B4u + esiIdx * 4u);
             if (vmin == vmin && vmax == vmax && vmin >= -10.0f && vmin <= 10.0f && vmax >= -10.0f && vmax <= 10.0f) {
                 outVMin = (vmin < 0.0f) ? 0.0f : ((vmin > 1.0f) ? 1.0f : vmin);
                 outVMax = (vmax < 0.0f) ? 0.0f : ((vmax > 1.0f) ? 1.0f : vmax);
