@@ -54,4 +54,4 @@ jobs:
           name: statsEdps-win32
           path: dist/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 30 
