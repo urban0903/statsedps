@@ -1242,7 +1242,7 @@ static void PaintTabMatches(HDC hdc, int x0, int y0, int W, int H) {
         DrawTextUtf8(hdc, rightX1 + 10, yItem + 8, "Нет данных каталога для этого слота (дождись подключения к авто)", g_app.fnt8, Col::DIM);
     } else {
         const ProfileCarEntry* dbCar = g_app.dbs.getProfileCar(g_app.shmCopy.baseHash);
-        const ProfileSlotEntry* dbSlot = nullptr;
+        const ProfileSlotData* dbSlot = nullptr;
         if (dbCar) {
             auto its = dbCar->slots.find(sel.key);
             if (its != dbCar->slots.end()) dbSlot = &its->second;
@@ -1612,16 +1612,12 @@ static void SendAutosculptZone(int slotIdx, int zoneIdx, float newVal, bool defe
 }
 
 static std::string BuildTuningPresetText() {
-    std::string out = "[statsEdps_Tuning]
-";
-    out += "car=" + std::string(g_app.shmCopy.baseHash) + "
-";
-    out += "mode=" + std::to_string(g_app.shmCopy.carMode) + "
-";
+    std::string out = "[statsEdps_Tuning]\r\n";
+    out += "car=" + std::string(g_app.shmCopy.baseHash) + "\r\n";
+    out += "mode=" + std::to_string(g_app.shmCopy.carMode) + "\r\n";
     for (int i = 0; i < NUM_SLIDERS; ++i) {
         char line[96];
-        std::snprintf(line, sizeof(line), "S_%08X=%.4f
-", SLIDER_DEFS[i].hash, g_app.shmCopy.sliders[i].value);
+        std::snprintf(line, sizeof(line), "S_%08X=%.4f\r\n", SLIDER_DEFS[i].hash, g_app.shmCopy.sliders[i].value);
         out += line;
     }
     if (g_app.shmCopy.autosculptBasePtr != 0) {
@@ -1630,8 +1626,7 @@ static std::string BuildTuningPresetText() {
                 float v = g_app.shmCopy.autosculptZones[s][z];
                 if (std::fabs(v) > 0.005f) {
                     char line[64];
-                    std::snprintf(line, sizeof(line), "AS_%d_%d=%.4f
-", s, z, v);
+                    std::snprintf(line, sizeof(line), "AS_%d_%d=%.4f\r\n", s, z, v);
                     out += line;
                 }
             }
@@ -1648,12 +1643,11 @@ static bool ApplyTuningPresetText(const std::string& text, std::string& outMsg) 
 
     size_t pos = 0;
     while (pos < text.size()) {
-        size_t end = text.find('
-', pos);
+        size_t end = text.find('\n', pos);
         if (end == std::string::npos) end = text.size();
         std::string ln = text.substr(pos, end - pos);
         pos = end + 1;
-        while (!ln.empty() && (ln.back() == '' || ln.back() == ' ' || ln.back() == '	')) ln.pop_back();
+        while (!ln.empty() && (ln.back() == '\r' || ln.back() == ' ' || ln.back() == '\t')) ln.pop_back();
         if (ln.empty() || ln[0] == '[' || ln[0] == '#' || ln[0] == ';') continue;
         size_t eq = ln.find('=');
         if (eq == std::string::npos) continue;
@@ -1851,7 +1845,7 @@ static void HandleButtonClick(int id) {
             wchar_t fBuf[MAX_PATH] = L"tuning_preset.ini";
             OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn);
             ofn.hwndOwner = g_app.hwnd;
-            ofn.lpstrFilter = L"Tuning Preset (*.ini;*.txt) *.ini;*.txt All Files *.* ";
+            ofn.lpstrFilter = L"Tuning Preset (*.ini;*.txt)\0*.ini;*.txt\0All Files\0*.*\0";
             ofn.lpstrFile = fBuf; ofn.nMaxFile = MAX_PATH;
             ofn.lpstrDefExt = L"ini";
             ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
@@ -1869,7 +1863,7 @@ static void HandleButtonClick(int id) {
             wchar_t fBuf[MAX_PATH] = {};
             OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn);
             ofn.hwndOwner = g_app.hwnd;
-            ofn.lpstrFilter = L"Tuning Preset (*.ini;*.txt) *.ini;*.txt All Files *.* ";
+            ofn.lpstrFilter = L"Tuning Preset (*.ini;*.txt)\0*.ini;*.txt\0All Files\0*.*\0";
             ofn.lpstrFile = fBuf; ofn.nMaxFile = MAX_PATH;
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
             if (GetOpenFileNameW(&ofn)) {
