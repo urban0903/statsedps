@@ -52,6 +52,7 @@ enum IpcCommandType : uint32_t {
     CMD_CYCLE_BP     = 4, // param1 = 1 (next), 2 (prev), 0 (auto)
     CMD_SYNC_KNOWN_CAR_TYPE = 5, // param1 = canonHashU32, param2 = bpCarType
     CMD_RESET_SLIDERS       = 6, // zero all unlocked sliders in Career + BP + TuningData + UI
+    CMD_SET_AUTOSCULPT      = 7, // param1 = sculptSlot (0..13), param2 = zone (0..9) | (deferRecalc<<8), fparam = 0..1
 };
 
 #pragma pack(push, 1)

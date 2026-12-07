@@ -60,7 +60,8 @@ struct MainThreadJob {
         JOB_RECALC_DYNO = 1,
         JOB_FIND_PACKED16 = 2,
         JOB_WRITE_SLIDERS_AND_RECALC = 3,
-        JOB_INSTALL_PART_AND_RECALC = 4
+        JOB_INSTALL_PART_AND_RECALC = 4,
+        JOB_SET_AUTOSCULPT_AND_RECALC = 5
     };
     struct SliderWriteOp {
         uint32_t hash = 0;
@@ -112,6 +113,10 @@ struct MainThreadJob {
     int           outBpApplied = 0;
     bool          outRearSynced = false;
     bool          outDynoOk = false;
+    // For JOB_SET_AUTOSCULPT_AND_RECALC
+    uint32_t      sculptSlot = 0;
+    uint32_t      sculptZone = 0;
+    float         sculptVal  = 0.0f;
 };
 static MainThreadJob g_mtJob;
 
@@ -280,7 +285,7 @@ static inline bool SafeWrite(uint32_t addr, const void* src, size_t len) {
     return SehCopyWrite(reinterpret_cast<void*>(addr), src, len);
 }
 #else
-// MinGW / GCC: fast thread-local VirtualQuery region cache for safe direct in-process memcpy
+// MinGW / GCC: fast thread-local VirtualQuery region cache (for safe direct in-process memcpy)
 struct MemRegionCacheEntry {
     uint32_t base = 0;
     uint32_t end  = 0;
@@ -970,6 +975,7 @@ struct WorkerState {
     std::unordered_set<uint32_t> allPartPtrs;
     std::unordered_map<uint32_t, uint32_t> partCarRefCount;
     std::unordered_map<std::string, VltCarInfo> vltCars;
+    std::unordered_map<std::string, std::string> pvHashToCarHash;
 
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> physArrCache;
     std::unordered_map<uint32_t, uint32_t> info3EFArrCache;
@@ -1203,6 +1209,10 @@ static bool EnsureVltIndexed(uint32_t seedPvehColl) {
         info.carKeyU32 = cKey;
         info.pvKeyU32  = SafeReadU32(cLay + 0x04);
         info.canonHash = ProStreetMeta::canonicalCarHash(ProStreetMeta::toHex8(cKey));
+        if (info.pvKeyU32 != 0 && info.pvKeyU32 != cKey) {
+            std::string pvCanon = ProStreetMeta::canonicalCarHash(ProStreetMeta::toHex8(info.pvKeyU32));
+            if (!pvCanon.empty() && pvCanon != info.canonHash) g_ws.pvHashToCarHash[pvCanon] = info.canonHash;
+        }
         info.rawName   = ProStreetMeta::normalizeCarName(TryReadAsciiSafe(SafeReadU32(cLay + 0x34)));
 
         uint32_t cpKey = SafeReadU32(cLay + 0x10);
@@ -1837,6 +1847,22 @@ static void ExecuteMainThreadJob() {
         }
         return;
     }
+
+    if (g_mtJob.type == MainThreadJob::JOB_SET_AUTOSCULPT_AND_RECALC) {
+        g_mtJob.outWrittenCount = 0;
+        if (g_mtJob.sculptSlot < static_cast<uint32_t>(AUTOSCULPT_READ_SLOTS) &&
+            g_mtJob.sculptZone < 10u) {
+            float v = std::max(0.0f, std::min(1.0f, g_mtJob.sculptVal));
+            uint32_t rel = 0x188Cu + 4u + g_mtJob.sculptSlot * 0x30u + g_mtJob.sculptZone * 4u;
+            for (int b = 0; b < g_mtJob.bpTargetCount; ++b) {
+                if (SafeWriteF32(g_mtJob.bpTargets[b] + rel, v)) g_mtJob.outWrittenCount++;
+            }
+            if (g_mtJob.outWrittenCount > 0 && g_mtJob.doDynoRecalc) {
+                g_mtJob.outDynoOk = runDynoRecalcNow(g_mtJob.bpAddr, g_mtJob.pvehArg, g_mtJob.mode);
+            }
+        }
+        return;
+    }
 }
 
 static LRESULT CALLBACK MainThreadMsgHook(int code, WPARAM wParam, LPARAM lParam) {
@@ -2322,7 +2348,7 @@ static void HandleCommand(
         std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg), "Выбран BP %d/%d (0x%08X)", nextI + 1, (int)cands.size(), g_ws.pinnedBpAddr);
         return;
     }
-    auto commitSliderBatch = [&](const std::vector<std::pair<int, float>>& ops) -> int {
+    auto commitSliderBatch = [&](const std::vector<std::pair<int, float>>& ops, bool wantDynoRecalc) -> int {
         if (ops.empty()) return 0;
 
         g_mtJob = MainThreadJob{};
@@ -2400,7 +2426,7 @@ static void HandleCommand(
         }
 
         // 4. Подготавливаем параметры мгновенного Dyno-пересчёта в том же кадре main-thread
-        if (validBp && curCarType0 != 0) {
+        if (wantDynoRecalc && validBp && curCarType0 != 0) {
             uint32_t pvehArg = 0;
             auto itPveh = g_ws.pvehArgByCtHash.find(curCarType0);
             if (itPveh != g_ws.pvehArgByCtHash.end()) pvehArg = itPveh->second;
@@ -2448,7 +2474,8 @@ static void HandleCommand(
         if (sIdx < 0) return;
         std::vector<std::pair<int, float>> ops;
         ops.emplace_back(sIdx, fp);
-        bool wrote = commitSliderBatch(ops) > 0;
+        bool wantRecalc = (p2 == 0u);
+        bool wrote = commitSliderBatch(ops, wantRecalc) > 0;
         g_ws.lastActiveActivityTick = GetTickCount();
         g_ws.lastFastPubHash = 0;
         g_shm->cmdResultOk = wrote ? 1u : 0u;
@@ -2461,7 +2488,7 @@ static void HandleCommand(
                 ops.emplace_back(i, 0.0f);
             }
         }
-        int resetCnt = commitSliderBatch(ops);
+        int resetCnt = commitSliderBatch(ops, true);
         g_ws.lastActiveActivityTick = GetTickCount();
         g_ws.lastFastPubHash = 0;
         g_shm->cmdResultOk = (resetCnt > 0) ? 1u : 0u;
@@ -2469,8 +2496,66 @@ static void HandleCommand(
                       resetCnt > 0 ? "Ползунки сброшены в 0 (%d шт.)" : "Нет доступных ползунков для сброса", resetCnt);
         return;
     }
+    if (cmdType == CMD_SET_AUTOSCULPT) {
+        uint32_t sSlot = p1;
+        uint32_t sZone = p2 & 0xFFu;
+        bool wantRecalc = ((p2 >> 8) == 0u);
+        if (sSlot >= static_cast<uint32_t>(AUTOSCULPT_READ_SLOTS) || sZone >= 10u) return;
+        uint32_t activeBp = g_ws.activeBpAddr;
+        if (!IsValidPtr(activeBp) || !IsValidBlueprint(activeBp)) return;
+
+        g_mtJob = MainThreadJob{};
+        g_mtJob.type       = MainThreadJob::JOB_SET_AUTOSCULPT_AND_RECALC;
+        g_mtJob.sculptSlot = sSlot;
+        g_mtJob.sculptZone = sZone;
+        g_mtJob.sculptVal  = std::max(0.0f, std::min(1.0f, fp));
+
+        auto addBpTarget = [&](uint32_t bp) {
+            if (!IsValidPtr(bp) || g_mtJob.bpTargetCount >= MainThreadJob::MAX_BATCH_BPS) return;
+            for (int i = 0; i < g_mtJob.bpTargetCount; ++i) if (g_mtJob.bpTargets[i] == bp) return;
+            g_mtJob.bpTargets[g_mtJob.bpTargetCount++] = bp;
+        };
+        addBpTarget(activeBp);
+        if (inTuningUi && IsValidPtr(g_tuningScreenPtr)) {
+            uint32_t tsBp = g_tuningScreenPtr + 0xE0u;
+            if (IsValidBlueprint(tsBp)) addBpTarget(tsBp);
+        }
+        if (g_ws.pinnedBpAddr == 0) {
+            std::vector<uint32_t> bps = CollectMatchingBps(g_ws.activeCanonHash, (g_raceDayActive != 0));
+            for (uint32_t bp : bps) addBpTarget(bp);
+        }
+
+        uint32_t curCarType0 = SafeReadU32(activeBp);
+        if (wantRecalc && curCarType0 != 0) {
+            uint32_t pvehArg = 0;
+            auto itPveh = g_ws.pvehArgByCtHash.find(curCarType0);
+            if (itPveh != g_ws.pvehArgByCtHash.end()) pvehArg = itPveh->second;
+            else if (g_lastPvehArg != 0) pvehArg = g_lastPvehArg;
+            if (pvehArg != 0) {
+                uint32_t modeV = SafeReadU32(activeBp + 0x2050u);
+                if (modeV > 3u) modeV = g_ws.activeMode;
+                g_mtJob.bpAddr       = activeBp;
+                g_mtJob.pvehArg      = pvehArg;
+                g_mtJob.mode         = modeV;
+                g_mtJob.doDynoRecalc = true;
+            }
+        }
+        bool ok = RunMainThreadJob(500u) && g_mtJob.outWrittenCount > 0;
+        if (ok) {
+            g_ws.cachedSculptZones[sSlot][sZone] = g_mtJob.sculptVal;
+            g_ws.lastActiveActivityTick = GetTickCount();
+            g_ws.lastFastPubHash = 0;
+        }
+        g_shm->cmdResultOk = ok ? 1u : 0u;
+        return;
+    }
     if (cmdType == CMD_INSTALL_PART) {
         if (p1 >= NUM_INSPECT_SLOTS) return;
+        if (g_monCtxMode == CTX_RACEDAY_PLAY) {
+            std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg),
+                          "Установка деталей отключена во время заезда — перейди в Гараж или Хаб");
+            return;
+        }
         uint32_t slotNum = INSPECT_SLOT_DEFS[p1].slot;
         uint32_t feSlot  = INSPECT_SLOT_DEFS[p1].feSlot; // ИСТИННЫЙ слот (0..164) в bp+0x58 и FECustomizationRecord+0x34!
         uint32_t idx = p2;
@@ -2561,6 +2646,16 @@ static void HandleCommand(
             uint16_t seedRearP = 0xFFFFu;
             if (!targetCrs.empty()) SafeRead(targetCrs[0] + 0x34u + rearBrakeFeSlot * 2u, &seedRearP, 2);
             haveVerifiedRear = findPacked16Safe(rearBrakeFeSlot, vltRearBrakePtr, idx, seedRearP, newRearP16, verifiedRearPart);
+        }
+
+        // Для 3D-деталей (Кузов/Капот/Спойлер) требуем строгого подтверждения из БД игры 0077F2E0,
+        // иначе возможен вылет при пересборке 3D-модели!
+        bool isVisualSlot = (slotNum == 7u || slotNum == 78u || slotNum == 90u);
+        if (isVisualSlot && !haveVerifiedPart) {
+            std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg),
+                          "Безопасная блокировка [%s]: деталь w2=%u не подтверждена БД игры (вылет предотвращён)",
+                          INSPECT_SLOT_DEFS[p1].nameUtf8, idx);
+            return;
         }
 
         // 3–5. Атомарно устанавливаем деталь (FECustomizationRecord + живые Blueprint) и пересчитываем Дино на ГЛАВНОМ потоке!
@@ -2742,6 +2837,10 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         }
 
         std::string canonHash = ProStreetMeta::canonicalCarHash(baseHash);
+        if (!canonHash.empty()) {
+            auto itPv = g_ws.pvHashToCarHash.find(canonHash);
+            if (itPv != g_ws.pvHashToCarHash.end()) canonHash = itPv->second;
+        }
         bool carOrModeChanged = (!canonHash.empty() && (canonHash != g_ws.activeCanonHash || localSnap.carMode != g_ws.activeMode));
         if (carOrModeChanged) {
             g_ws.activeBaseHash = baseHash; g_ws.activeCanonHash = canonHash; g_ws.activeVarHash = varHash;
@@ -2796,9 +2895,9 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             if (needBounds) {
                 g_ws.lastBoundsPollTick = now;
                 std::unordered_map<uint32_t, SliderBound> bnds;
-                if (TraverseSliderTree(td + 0x10u, true, nullptr, nullptr, &bnds) > 0 && bnds.size() >= g_ws.curBounds.size()) {
-                    g_ws.curBounds = bnds;
-                    g_ws.hasLiveBounds = true;
+                if (TraverseSliderTree(td + 0x10u, true, nullptr, nullptr, &bnds) > 0) {
+                    for (const auto& kv : bnds) g_ws.curBounds[kv.first] = kv.second;
+                    if (g_ws.curBounds.size() >= 15) g_ws.hasLiveBounds = true;
                 }
             }
         } else if (IsValidPtr(g_tuningMapPtr) && g_tuningMapSeq != g_ws.tuningMapSeqAtCarSwitch) {
@@ -2821,22 +2920,45 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             }
         }
 
-        // 2. В Гараже / Магазине / Стайлинге используем точный Blueprint* из [EBP-0x32C]+0x2C напрямую,
-        //    без ожидания входа в Autosculpt и без 2-гигабайтного скана кучи.
+        // 2. В Гараже / Магазине / Стайлинге используем точный Blueprint* из [EBP-0x32C]+0x2C напрямую
+        //    (без 5-секундного таймаута и с автообучением unknown carType -> activeCanonHash).
         bool canUseDirectBp = (activeBp == 0) && hasDirectCar && (g_ws.pinnedBpAddr == 0) &&
                               (g_monCtxMode == CTX_GARAGE || g_monCtxMode == CTX_TUNING_UI ||
                                g_monCtxMode == CTX_CARLOT || g_monCtxMode == CTX_SHOP);
         if (canUseDirectBp) {
             uint32_t dType = GetBpCarTypeId(directCar.bpPtr);
             std::string dHash = IdentifyBpCarModel(directCar.bpPtr, dType);
-            bool hashOk = g_ws.activeCanonHash.empty() ||
-                          (!dHash.empty() && dHash == g_ws.activeCanonHash) ||
-                          (dHash.empty() && (now - directCar.tick) < 5000u && directCar.carMode == g_ws.activeMode);
+            if (!dHash.empty()) {
+                auto itPv = g_ws.pvHashToCarHash.find(dHash);
+                if (itPv != g_ws.pvHashToCarHash.end()) dHash = itPv->second;
+            }
+            if (dHash.empty() && !g_ws.activeCanonHash.empty() && dType > 0) {
+                g_ws.knownHashByType[dType] = g_ws.activeCanonHash;
+                g_ws.knownTypeByHash[g_ws.activeCanonHash] = dType;
+                dHash = g_ws.activeCanonHash;
+            }
+            bool hashOk = g_ws.activeCanonHash.empty() || dHash.empty() || (dHash == g_ws.activeCanonHash);
             if (hashOk) {
                 activeBp = directCar.bpPtr;
                 candCount = 1;
                 candIdx = 0;
                 bpSourceLabel = "GarageDirect";
+            }
+        }
+
+        // 3. В Race Day (Хаб / Заезд) используем прямой BuildCarSpec Blueprint игрока (isBot==0)
+        if (activeBp == 0 && g_ws.pinnedBpAddr == 0 &&
+            (g_monCtxMode == CTX_RACEDAY_HUB || g_monCtxMode == CTX_RACEDAY_PLAY)) {
+            uint32_t rdBp = g_directBuildBp;
+            if (IsValidBlueprint(rdBp)) {
+                uint32_t rType = GetBpCarTypeId(rdBp);
+                std::string rHash = IdentifyBpCarModel(rdBp, rType);
+                if (g_ws.activeCanonHash.empty() || rHash.empty() || rHash == g_ws.activeCanonHash) {
+                    activeBp = rdBp;
+                    candCount = 1;
+                    candIdx = 0;
+                    bpSourceLabel = "RaceDayDirect";
+                }
             }
         }
         if (activeBp == 0) {
@@ -2947,7 +3069,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             auto itB = g_ws.curBounds.find(dst.hash);
             if (itB != g_ws.curBounds.end()) {
                 dst.minBound = itB->second.minB; dst.maxBound = itB->second.maxB; dst.locked = itB->second.locked ? 1 : 0;
-            } else if (g_ws.hasLiveBounds || (!hasBpSliders && !inTuningUi)) {
+            } else if ((g_ws.hasLiveBounds && g_ws.curBounds.size() >= 25) || (!hasBpSliders && !inTuningUi)) {
                 dst.minBound = 0.0f; dst.maxBound = 0.0f; dst.locked = 1;
             } else {
                 int pSlot = SLIDER_DEFS[i].partSlot;

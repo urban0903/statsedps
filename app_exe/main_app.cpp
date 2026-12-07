@@ -72,6 +72,12 @@ struct SliderHit {
     int capL1 = 0, capL2 = 0, tx1 = 0, tx2 = 0, capR1 = 0, capR2 = 0, y1 = 0, y2 = 0;
 };
 
+struct SculptZoneHit {
+    int slotIdx = 0; // 0..13
+    int zoneIdx = 0; // 0..9
+    RECT rc{};
+};
+
 enum BtnId {
     BTN_MODE_TOGGLE = 1,
     BTN_TEMP_SNAP,
@@ -93,6 +99,23 @@ enum BtnId {
     BTN_DIFF_UP,
     BTN_DIFF_DN,
     BTN_RESET_SLIDERS,
+    // Tab 1: Presets & Revert + Autosculpt slot pills
+    BTN_PRESET_COPY,
+    BTN_PRESET_PASTE,
+    BTN_PRESET_SAVE,
+    BTN_PRESET_LOAD,
+    BTN_SLIDERS_REVERT,
+    BTN_SCULPT_TAB_0, // Обвес
+    BTN_SCULPT_TAB_1, // Пер. бамп
+    BTN_SCULPT_TAB_2, // Зад. бамп
+    BTN_SCULPT_TAB_3, // Пороги
+    BTN_SCULPT_TAB_4, // Капот
+    BTN_SCULPT_TAB_5, // Спойлер
+    // Tab 2: Sub-modes & part list scroll
+    BTN_T2_MODE_MATCHES,
+    BTN_T2_MODE_INSTALL,
+    BTN_INST_LIST_UP,
+    BTN_INST_LIST_DN,
 };
 
 struct ModeMeta {
@@ -185,17 +208,25 @@ struct AppState {
     uint32_t flashTick = 0;
 
     int activeTab = 1; // 1=Тюнинг, 2=Совпадения, 3=Расчеты, 4=Data Info
+    int tab2SubMode = 0; // 0=Анализ совпадений, 1=Установка деталей
     int selectedDetailRow = 0; // 0..9
     int browseIdx = -1;        // -1 = installed idx
     int scrollSame = 0;
     int scrollDiff = 0;
+    int scrollInstallList = 0;
     uint64_t lastDetailStateHash = 0;
+
+    // Tab 1: Baseline sliders (for change highlight & revert) + active Autosculpt tab
+    bool hasBaseSliders = false;
+    std::array<float, NUM_SLIDERS> baseSliderVals{};
+    int activeSculptTab = 0; // 0=Обвес, 1=Пер.бамп, 2=Зад.бамп, 3=Пороги, 4=Капот, 5=Спойлер
 
     DetailRowView detailRows[NUM_INSPECT_SLOTS];
 
     // Interactive state
-    std::vector<HitRect>   buttons;
-    std::vector<SliderHit> sliderHits;
+    std::vector<HitRect>       buttons;
+    std::vector<SliderHit>     sliderHits;
+    std::vector<SculptZoneHit> sculptHits;
     int draggingSliderIdx = -1;
     int hoverBtnId = 0;
 
@@ -797,7 +828,13 @@ static void DrawSliderRow(HDC hdc, int x, int y, int rowH, int sIdx) {
     int tMid = tx1 + tw / 2;
     int yT = y + (rowH - 12) / 2;
 
-    DrawTextUtf8(hdc, x, yT, def.nameUtf8, g_app.fnt8, locked ? Col::LOCK_TEXT : Col::TEXT);
+    bool isModified = (!locked && st.hasValue && g_app.hasBaseSliders &&
+                       std::fabs(st.value - g_app.baseSliderVals[sIdx]) > 0.015f);
+    if (isModified) {
+        FillRectCol(hdc, x - 7, yMid - 2, x - 3, yMid + 2, Col::SLIDER_ACC);
+    }
+    DrawTextUtf8(hdc, x, yT, def.nameUtf8, isModified ? g_app.fnt8B : g_app.fnt8,
+                 locked ? Col::LOCK_TEXT : (isModified ? Col::SLIDER_ACC : Col::TEXT));
 
     float valF = (st.hasValue && std::isfinite(st.value)) ? st.value : 0.0f;
     float ticks = std::max(-10.0f, std::min(10.0f, valF * 10.0f));
@@ -887,234 +924,382 @@ static std::string FormatSculptSlot(int slotIdx, bool compact) {
     return out;
 }
 
+static int ResolveActiveSculptSlot(int tabIdx) {
+    if (tabIdx == 0) {
+        // Автовыбор активного слота обвеса/Widebody (6..11), если на нём есть ненулевые зоны
+        for (int s = 6; s <= 11; ++s) {
+            for (int z = 0; z < 10; ++z) {
+                if (std::fabs(g_app.shmCopy.autosculptZones[s][z]) > 0.005f) return s;
+            }
+        }
+        return 6;
+    }
+    static constexpr int kMap[6] = { 6, 0, 1, 2, 12, 13 };
+    return (tabIdx >= 0 && tabIdx < 6) ? kMap[tabIdx] : 6;
+}
+
 static void PaintTabTuning(HDC hdc, int x0, int y0, int W, int H) {
     int xMid = x0 + W / 2;
-    DrawLine(hdc, xMid, y0 + 4, xMid, y0 + 266, Col::GRID);
+    DrawLine(hdc, xMid, y0 + 4, xMid, y0 + 258, Col::GRID);
 
     // Left: Suspension (0..14)
-    DrawCenteredUtf8(hdc, x0 + 8, xMid - 6, y0 + 4, "ПОДВЕСКА", g_app.fnt8B, Col::NUM);
-    int yL = y0 + 19;
-    for (int i = 0; i < 15; ++i) { DrawSliderRow(hdc, x0 + 12, yL, 16, i); yL += 16; }
+    DrawCenteredUtf8(hdc, x0 + 8, xMid - 6, y0 + 3, "ПОДВЕСКА", g_app.fnt8B, Col::NUM);
+    int yL = y0 + 18;
+    for (int i = 0; i < 15; ++i) { DrawSliderRow(hdc, x0 + 14, yL, 16, i); yL += 16; }
 
     // Right: Engine (15..19), Drivetrain (20..26), Brakes (27..29)
-    int xR = xMid + 10, yR = y0 + 4;
-    DrawCenteredUtf8(hdc, xR, x0 + W - 12, yR, "ДВИГАТЕЛЬ", g_app.fnt8B, Col::NUM); yR += 14;
+    int xR = xMid + 12, yR = y0 + 3;
+    DrawCenteredUtf8(hdc, xR, x0 + W - 12, yR, "ДВИГАТЕЛЬ", g_app.fnt8B, Col::NUM); yR += 13;
     for (int i = 15; i < 20; ++i) { DrawSliderRow(hdc, xR, yR, 14, i); yR += 14; }
-    yR += 3;
-    DrawCenteredUtf8(hdc, xR, x0 + W - 12, yR, "ТРАНСМИССИЯ", g_app.fnt8B, Col::NUM); yR += 14;
+    yR += 2;
+    DrawCenteredUtf8(hdc, xR, x0 + W - 12, yR, "ТРАНСМИССИЯ", g_app.fnt8B, Col::NUM); yR += 13;
     for (int i = 20; i < 27; ++i) { DrawSliderRow(hdc, xR, yR, 14, i); yR += 14; }
-    yR += 3;
-    DrawCenteredUtf8(hdc, xR, x0 + W - 12, yR, "ТОРМОЗА", g_app.fnt8B, Col::NUM); yR += 14;
+    yR += 2;
+    DrawCenteredUtf8(hdc, xR, x0 + W - 12, yR, "ТОРМОЗА", g_app.fnt8B, Col::NUM); yR += 13;
     for (int i = 27; i < 30; ++i) { DrawSliderRow(hdc, xR, yR, 14, i); yR += 14; }
 
-    // Bottom split: Autosculpt | Installed Upgrade Parts
-    int ySep = y0 + 270;
-    DrawLine(hdc, x0 + 10, ySep, x0 + W - 10, ySep, Col::BORDER);
-    int xDiv = x0 + 436;
-    DrawLine(hdc, xDiv, ySep + 4, xDiv, ySep + 86, Col::GRID);
+    // Preset & Action Toolbar
+    int yBar = y0 + 262;
+    DrawLine(hdc, x0 + 10, yBar, x0 + W - 10, yBar, Col::BORDER);
+    int bx = x0 + 12, by1 = yBar + 4, by2 = yBar + 23;
+    DrawTextUtf8(hdc, bx, by1 + 3, "Пресеты:", g_app.fnt8B, Col::NUM);
+    bx += 58;
+    DrawButton(hdc, BTN_PRESET_COPY,    bx, by1, bx + 78, by2, "Копировать", Col::BORDER, Col::TEXT, g_app.fnt7B); bx += 82;
+    DrawButton(hdc, BTN_PRESET_PASTE,   bx, by1, bx + 70, by2, "Вставить",   Col::BORDER, Col::TEXT, g_app.fnt7B); bx += 74;
+    DrawButton(hdc, BTN_PRESET_SAVE,    bx, by1, bx + 84, by2, "Сохранить...", Col::BORDER, Col::TEXT, g_app.fnt7B); bx += 88;
+    DrawButton(hdc, BTN_PRESET_LOAD,    bx, by1, bx + 84, by2, "Загрузить...", Col::BORDER, Col::TEXT, g_app.fnt7B); bx += 92;
 
-    DrawTextUtf8(hdc, x0 + 12, ySep + 4, "Autosculpt", g_app.fnt8B, Col::NUM);
-    std::string bodyVal = "— (ожидание)"; bool bodyNZ = false;
-    if (g_app.shmCopy.autosculptBasePtr != 0) {
-        bodyVal = "0% (сток)";
-        for (int s = 6; s <= 11; ++s) {
-            std::string wb = FormatSculptSlot(s, false);
-            if (!wb.empty()) { bodyVal = "Обвес: " + wb; bodyNZ = true; break; }
+    DrawButton(hdc, BTN_SLIDERS_REVERT, x0 + W - 186, by1, x0 + W - 104, by2, "Откат", Col::SLIDER_ACC, Col::SLIDER_ACC, g_app.fnt7B);
+    DrawButton(hdc, BTN_RESET_SLIDERS,  x0 + W - 98,  by1, x0 + W - 12,  by2, "Сброс в 0", Col::SLIDER_NEG, Col::TEXT, g_app.fnt7B);
+
+    // Interactive Autosculpt Editor (replaces old read-only text & duplicate 8-part box)
+    int yAs = yBar + 27;
+    DrawLine(hdc, x0 + 10, yAs, x0 + W - 10, yAs, Col::GRID);
+    int sx = x0 + 12, sy1 = yAs + 4, sy2 = yAs + 22;
+    DrawTextUtf8(hdc, sx, sy1 + 3, "Autosculpt:", g_app.fnt8B, Col::NUM);
+    sx += 72;
+
+    static constexpr const char* kScTabs[6] = { "Обвес", "Пер.бамп", "Зад.бамп", "Пороги", "Капот", "Спойлер" };
+    static constexpr int kScW[6] = { 58, 66, 66, 56, 54, 62 };
+    for (int t = 0; t < 6; ++t) {
+        bool act = (g_app.activeSculptTab == t);
+        DrawButton(hdc, BTN_SCULPT_TAB_0 + t, sx, sy1, sx + kScW[t], sy2, kScTabs[t],
+                   act ? Col::NUM : Col::BORDER, act ? Col::NUM : Col::TEXT, act ? g_app.fnt7B : g_app.fnt7);
+        sx += kScW[t] + 4;
+    }
+
+    const char* partLbl = (g_app.activeSculptTab == 4) ? g_app.shmCopy.hoodName
+                        : (g_app.activeSculptTab == 5) ? g_app.shmCopy.spoilerName
+                        : g_app.shmCopy.bodyName;
+    std::string pInfo = std::string("Деталь: ") + (partLbl && partLbl[0] ? partLbl : "—") + "  (ЛКМ/колесо ±5%, Shift ±10%, ПКМ=0)";
+    DrawClippedUtf8(hdc, sx + 4, sy1 + 4, x0 + W - 12, sy2, pInfo, g_app.fnt7, Col::DIM);
+
+    // 10 interactive zone tiles Z1..Z10
+    int sculptSlot = ResolveActiveSculptSlot(g_app.activeSculptTab);
+    bool hasSculpt = (g_app.shmCopy.autosculptBasePtr != 0 && g_app.bridge.isConnected());
+    int zTop = sy2 + 4, zBot = zTop + 34;
+    int totalW = W - 24;
+    int tileGap = 4;
+    int tileW = (totalW - tileGap * 9) / 10;
+
+    for (int z = 0; z < 10; ++z) {
+        int zx1 = x0 + 12 + z * (tileW + tileGap);
+        int zx2 = zx1 + tileW;
+        float fv = hasSculpt ? std::max(0.0f, std::min(1.0f, g_app.shmCopy.autosculptZones[sculptSlot][z])) : 0.0f;
+        int pct = (int)std::lround(fv * 100.0f);
+        bool nz = (pct > 0);
+
+        DrawBox(hdc, zx1, zTop, zx2, zBot, nz ? Col::ROW_SEL : Col::ROW_A, nz ? Col::SCULPT_VAL : Col::GRID);
+        char zLbl[12], pLbl[12];
+        std::snprintf(zLbl, sizeof(zLbl), "Z%d", z + 1);
+        std::snprintf(pLbl, sizeof(pLbl), hasSculpt ? "%d%%" : "—", pct);
+        DrawCenteredUtf8(hdc, zx1, zx2, zTop + 2, zLbl, g_app.fnt7B, nz ? Col::NUM : Col::DIM);
+        DrawCenteredUtf8(hdc, zx1, zx2, zTop + 14, pLbl, nz ? g_app.fnt8B : g_app.fnt8, nz ? Col::SCULPT_VAL : Col::TEXT);
+
+        // Mini fill bar at bottom of tile
+        int barY1 = zBot - 5, barY2 = zBot - 2;
+        FillRectCol(hdc, zx1 + 3, barY1, zx2 - 3, barY2, Col::TRACK_BLOCK);
+        if (pct > 0) {
+            int bw = (int)std::lround((zx2 - zx1 - 6) * (pct / 100.0f));
+            if (bw > 0) FillRectCol(hdc, zx1 + 3, barY1, zx1 + 3 + bw, barY2, Col::SLIDER_POS);
         }
-        if (!bodyNZ) {
-            std::string segs;
-            auto addS = [&](const char* p, int idx) {
-                std::string z = FormatSculptSlot(idx, true);
-                if (!z.empty()) { if (!segs.empty()) segs += " | "; segs += p + z; }
-            };
-            addS("Пер: ", 0); addS("Зад: ", 1); addS("Пор: ", 2);
-            if (!segs.empty()) { bodyVal = segs; bodyNZ = true; }
+
+        if (hasSculpt) {
+            g_app.sculptHits.push_back({ sculptSlot, z, { zx1, zTop, zx2, zBot } });
         }
     }
-    std::string hoodZ = FormatSculptSlot(12, false), spZ = FormatSculptSlot(13, false);
-    std::string hoodVal = (g_app.shmCopy.autosculptBasePtr == 0) ? "— (ожидание)" : (hoodZ.empty() ? "0% (сток)" : hoodZ);
-    std::string spVal   = (g_app.shmCopy.autosculptBasePtr == 0) ? "— (ожидание)" : (spZ.empty()   ? "0% (сток)" : spZ);
 
-    struct ScRow { const char* lbl; const char* part; std::string val; bool act; };
-    ScRow scRows[3] = {
-        { "Кузов",   g_app.shmCopy.bodyName[0]    ? g_app.shmCopy.bodyName    : "—", bodyVal, bodyNZ },
-        { "Капот",   g_app.shmCopy.hoodName[0]    ? g_app.shmCopy.hoodName    : "—", hoodVal, !hoodZ.empty() },
-        { "Спойлер", g_app.shmCopy.spoilerName[0] ? g_app.shmCopy.spoilerName : "—", spVal,   !spZ.empty() },
-    };
-    int yS = ySep + 20;
-    for (int i = 0; i < 3; ++i) {
-        DrawBox(hdc, x0 + 12, yS, xDiv - 6, yS + 19, (i % 2 == 0) ? Col::ROW_A : Col::ROW_B, Col::GRID);
-        DrawTextUtf8(hdc, x0 + 16, yS + 3, scRows[i].lbl, g_app.fnt8B, Col::SYM);
-        DrawLine(hdc, x0 + 70, yS, x0 + 70, yS + 19, Col::GRID);
-        std::string txt = std::string(scRows[i].part) + "  |  " + scRows[i].val;
-        DrawClippedUtf8(hdc, x0 + 76, yS + 2, xDiv - 10, yS + 18, txt, scRows[i].act ? g_app.fnt8B : g_app.fnt8, scRows[i].act ? Col::SCULPT_VAL : Col::DIM);
-        yS += 20;
-    }
-
-    // Right: Installed Parts (4x2)
-    DrawTextUtf8(hdc, xDiv + 8, ySep + 4, "Тюнинг", g_app.fnt8B, Col::NUM);
-    int pColW = 192, pRowH = 16;
-    for (int i = 0; i < NUM_UPGRADE_PARTS; ++i) {
-        int col = (i < 4) ? 0 : 1, row = i % 4;
-        int px1 = xDiv + 8 + col * (pColW + 6), py1 = ySep + 20 + row * pRowH;
-        int px2 = px1 + pColW, py2 = py1 + pRowH - 1;
-        DrawBox(hdc, px1, py1, px2, py2, (row % 2 == 0) ? Col::ROW_A : Col::ROW_B, Col::GRID);
-        DrawTextUtf8(hdc, px1 + 5, py1 + 2, INSPECT_SLOT_DEFS[i].nameUtf8, g_app.fnt8, Col::TEXT);
-        int xSep = px2 - 54;
-        DrawLine(hdc, xSep, py1, xSep, py2, Col::GRID);
-        std::string vTxt = g_app.shmCopy.upgradeShort[i][0] ? g_app.shmCopy.upgradeShort[i] : "—";
-        bool hasV = (vTxt != "—");
-        DrawCenteredUtf8(hdc, xSep + 1, px2 - 1, py1 + 2, vTxt, hasV ? g_app.fnt8B : g_app.fnt8, hasV ? Col::SCULPT_VAL : Col::DIM);
-    }
-
-    // Footer status + Reset Sliders button
+    // Footer status
     const char* sName = "Ожидание чтения ползунков...";
     if (g_app.shmCopy.sliderSource == SLIDER_SRC_TUNINGDATA) sName = "TuningData [LIVE]";
     else if (g_app.shmCopy.sliderSource == SLIDER_SRC_BLUEPRINT) sName = "Blueprint [LIVE]";
     else if (g_app.shmCopy.sliderSource == SLIDER_SRC_TUNINGMAP) sName = "TuningMap [LIVE]";
     std::string foot = std::string(sName) + "  (" + GetCtxLabel(g_app.shmCopy.ctxMode, g_app.shmCopy.raceDayActive)
                      + " | " + (g_app.shmCopy.bpSourceLabel[0] ? g_app.shmCopy.bpSourceLabel : "—")
-                     + ")  |  ◄ / ► или клик (ПКМ = 0)";
-    DrawClippedUtf8(hdc, x0 + 12, y0 + H - 17, x0 + W - 102, y0 + H - 3, foot, g_app.fnt7, Col::DIM);
-    DrawButton(hdc, BTN_RESET_SLIDERS, x0 + W - 96, y0 + H - 19, x0 + W - 10, y0 + H - 2, "Сброс в 0", Col::BORDER, Col::TEXT, g_app.fnt7B);
+                     + ")  |  Шаг: ±0.5 (Shift: ±1.0, ПКМ = 0)";
+    uint32_t flashAge = GetTickCount() - g_app.flashTick;
+    if (!g_app.flashMsg.empty() && flashAge < 4000u) {
+        DrawClippedUtf8(hdc, x0 + 12, y0 + H - 16, x0 + W - 12, y0 + H - 2, g_app.flashMsg, g_app.fnt7B, g_app.flashOk ? Col::SLIDER_POS : Col::SLIDER_NEG);
+    } else {
+        DrawClippedUtf8(hdc, x0 + 12, y0 + H - 16, x0 + W - 12, y0 + H - 2, foot, g_app.fnt7, Col::DIM);
+    }
 }
 
 static void PaintTabMatches(HDC hdc, int x0, int y0, int W, int H) {
+    // Sub-mode switcher bar: [Анализ совпадений] | [Установка деталей]
+    int sy1 = y0 + 3, sy2 = y0 + 22;
+    bool isMatch = (g_app.tab2SubMode == 0);
+    DrawButton(hdc, BTN_T2_MODE_MATCHES, x0 + 12,  sy1, x0 + 162, sy2, "Анализ совпадений",
+               isMatch ? Col::NUM : Col::BORDER, isMatch ? Col::NUM : Col::TEXT, isMatch ? g_app.fnt8B : g_app.fnt8);
+    DrawButton(hdc, BTN_T2_MODE_INSTALL, x0 + 168, sy1, x0 + 318, sy2, "Установка деталей",
+               !isMatch ? Col::SLIDER_POS : Col::BORDER, !isMatch ? Col::SLIDER_POS : Col::TEXT, !isMatch ? g_app.fnt8B : g_app.fnt8);
+
     uint32_t flashAge = GetTickCount() - g_app.flashTick;
     if (!g_app.flashMsg.empty() && flashAge < 4000u) {
-        DrawClippedUtf8(hdc, x0 + 12, y0 + 5, x0 + W - 12, y0 + 21, g_app.flashMsg, g_app.fnt8B, g_app.flashOk ? Col::SLIDER_POS : Col::SLIDER_NEG);
+        DrawClippedUtf8(hdc, x0 + 328, sy1 + 3, x0 + W - 12, sy2, g_app.flashMsg, g_app.fnt8B, g_app.flashOk ? Col::SLIDER_POS : Col::SLIDER_NEG);
     } else {
-        char hdr[180];
-        std::snprintf(hdr, sizeof(hdr), "Совпадения (%u/76)  |  %s  |  %s [%s]  |  ◄ / ► выбор -> [Установить]",
+        char hdr[160];
+        std::snprintf(hdr, sizeof(hdr), "База: %u/76  |  %s  |  %s [%s]",
                       (unsigned)g_app.dbs.profCars.size(),
                       g_app.shmCopy.detailSourceLabel[0] ? g_app.shmCopy.detailSourceLabel : "—",
                       GetCtxLabel(g_app.shmCopy.ctxMode, g_app.shmCopy.raceDayActive).c_str(),
                       g_app.shmCopy.bpSourceLabel[0] ? g_app.shmCopy.bpSourceLabel : "—");
-        DrawClippedUtf8(hdc, x0 + 12, y0 + 5, x0 + W - 12, y0 + 21, hdr, g_app.fnt8B, Col::NUM);
+        DrawClippedUtf8(hdc, x0 + 328, sy1 + 4, x0 + W - 12, sy2, hdr, g_app.fnt7, Col::DIM);
     }
 
-    // 10-slot table
-    const int colW[8] = { 46, 102, 52, 194, 76, 80, 130, W - 24 - (46 + 102 + 52 + 194 + 76 + 80 + 130) };
-    const char* colT[8] = { "Слот", "Категория", "idx/cnt", "Этап — Бренд", "phys key", "brandHash", "Совп. phys key", "Только brandHash" };
-    int xC[9] = { x0 + 12 };
-    for (int i = 0; i < 8; ++i) xC[i + 1] = xC[i] + colW[i];
+    if (g_app.tab2SubMode == 0) {
+        // ====================================================================
+        // Sub-mode 0: Clean Read-Only Match Analysis (no accidental installs)
+        // ====================================================================
+        const int colW[8] = { 46, 102, 52, 194, 76, 80, 130, W - 24 - (46 + 102 + 52 + 194 + 76 + 80 + 130) };
+        const char* colT[8] = { "Слот", "Категория", "idx/cnt", "Этап — Бренд", "phys key", "brandHash", "Совп. phys key", "Только brandHash" };
+        int xC[9] = { x0 + 12 };
+        for (int i = 0; i < 8; ++i) xC[i + 1] = xC[i] + colW[i];
 
-    int yHdr = y0 + 22, hdrH = 16;
-    DrawBox(hdc, xC[0], yHdr, xC[8], yHdr + hdrH, Col::HEADER_BG, Col::BORDER);
-    for (int i = 0; i < 8; ++i) {
-        DrawTextUtf8(hdc, xC[i] + 4, yHdr + 2, colT[i], g_app.fnt8B, Col::TITLE);
-        if (i > 0) DrawLine(hdc, xC[i], yHdr, xC[i], yHdr + hdrH, Col::GRID);
+        int yHdr = y0 + 25, hdrH = 16;
+        DrawBox(hdc, xC[0], yHdr, xC[8], yHdr + hdrH, Col::HEADER_BG, Col::BORDER);
+        for (int i = 0; i < 8; ++i) {
+            DrawTextUtf8(hdc, xC[i] + 4, yHdr + 2, colT[i], g_app.fnt8B, Col::TITLE);
+            if (i > 0) DrawLine(hdc, xC[i], yHdr, xC[i], yHdr + hdrH, Col::GRID);
+        }
+
+        int yRow = yHdr + hdrH, rowH = 15;
+        for (int r = 0; r < NUM_INSPECT_SLOTS; ++r) {
+            const DetailRowView& it = g_app.detailRows[r];
+            bool isSel = (r == g_app.selectedDetailRow);
+            DrawBox(hdc, xC[0], yRow, xC[8], yRow + rowH, isSel ? Col::ROW_SEL : ((r % 2 == 0) ? Col::ROW_A : Col::ROW_B), isSel ? Col::NUM : Col::GRID);
+            for (int i = 1; i < 8; ++i) DrawLine(hdc, xC[i], yRow, xC[i], yRow + rowH, Col::GRID);
+
+            char sBuf[16]; std::snprintf(sBuf, sizeof(sBuf), "#%03d", it.slotNum);
+            DrawTextUtf8(hdc, xC[0] + 4, yRow + 1, sBuf, g_app.fnt8B, isSel ? Col::NUM : Col::SYM);
+            DrawTextUtf8(hdc, xC[1] + 4, yRow + 1, it.name, isSel ? g_app.fnt8B : g_app.fnt8, Col::TEXT);
+
+            bool pending = isSel && g_app.browseIdx >= 0 && (uint32_t)g_app.browseIdx != it.idx;
+            char iBuf[24]; std::snprintf(iBuf, sizeof(iBuf), pending ? "%u/%u*" : "%u/%u", it.viewIdx, it.mCount);
+            DrawTextUtf8(hdc, xC[2] + 4, yRow + 1, iBuf, pending ? g_app.fnt8B : g_app.fnt8,
+                         pending ? Col::SLIDER_ACC : (it.viewIdx > 0 ? Col::TEXT : Col::DIM));
+
+            COLORREF lblCol = (it.viewIdx > 0) ? Col::SCULPT_VAL : Col::DIM;
+            DrawStageBrandText(hdc, xC[3] + 4, yRow + 1, it.stageName + " — ", it.brandName, "", it.isRawBrand, it.viewIdx > 0, lblCol, xC[4] - 2);
+            DrawTextUtf8(hdc, xC[4] + 4, yRow + 1, it.hasPhys ? it.physHex : "—", g_app.fnt8, it.hasPhys ? Col::NUM : Col::DIM);
+            DrawTextUtf8(hdc, xC[5] + 4, yRow + 1, !it.brandHash.empty() ? it.brandHash : "—", g_app.fnt8, !it.brandHash.empty() ? Col::SYM : Col::DIM);
+
+            size_t nSame = it.samePhys.size(), nDiff = it.diffPhys.size();
+            std::string sSame = g_app.dbs.profCars.empty() ? "нет базы" : (nSame > 0 ? (std::to_string(nSame) + " др. авто") : "уникально");
+            std::string sDiff = (nDiff > 0) ? (std::to_string(nDiff) + " др. авто (≠phys)") : "—";
+            DrawTextUtf8(hdc, xC[6] + 4, yRow + 1, sSame, nSame > 0 ? g_app.fnt8B : g_app.fnt8, nSame > 0 ? Col::SLIDER_POS : Col::DIM);
+            DrawTextUtf8(hdc, xC[7] + 4, yRow + 1, sDiff, nDiff > 0 ? g_app.fnt8B : g_app.fnt8, nDiff > 0 ? Col::SLIDER_ACC : Col::DIM);
+            yRow += rowH;
+        }
+
+        // Preview bar (Read-only ◄ / ► to inspect other variants in catalog)
+        int yBar = yRow + 4;
+        DrawBox(hdc, x0 + 12, yBar, x0 + W - 12, yBar + 22, Col::HEADER_BG, Col::BORDER);
+        const DetailRowView& sel = g_app.detailRows[g_app.selectedDetailRow];
+        bool isPend = (g_app.browseIdx >= 0 && (uint32_t)g_app.browseIdx != sel.idx);
+        DrawTextUtf8(hdc, x0 + W - 134, yBar + 5, "Просмотр:", g_app.fnt7, Col::DIM);
+        DrawButton(hdc, BTN_PART_PREV, x0 + W - 74, yBar + 2, x0 + W - 48, yBar + 20, "◄");
+        DrawButton(hdc, BTN_PART_NEXT, x0 + W - 44, yBar + 2, x0 + W - 18, yBar + 20, "►");
+
+        char preH[128], sufH[128];
+        std::snprintf(preH, sizeof(preH), "#%03d [%s]: %s — ", sel.slotNum, sel.name.c_str(), sel.stageName.c_str());
+        if (isPend)
+            std::snprintf(sufH, sizeof(sufH), " (просмотр %u / уст. %u из %u) | phys=%s", sel.viewIdx, sel.idx, sel.mCount, sel.hasPhys ? sel.physHex.c_str() : "—");
+        else
+            std::snprintf(sufH, sizeof(sufH), " (уст. %u/%u) | phys=%s | brand=%s", sel.idx, sel.mCount, sel.hasPhys ? sel.physHex.c_str() : "—", !sel.brandHash.empty() ? sel.brandHash.c_str() : "—");
+        DrawStageBrandText(hdc, x0 + 18, yBar + 4, preH, sel.brandName, sufH, sel.isRawBrand, true, Col::NUM, x0 + W - 140);
+
+        // Two scrollable match lists
+        int yBox = yBar + 24, yEnd = y0 + H - 6, mid = x0 + W / 2;
+        const int pageRows = 8;
+
+        DrawBox(hdc, x0 + 12, yBox, mid - 3, yEnd, Col::BG, Col::BORDER);
+        DrawBox(hdc, x0 + 12, yBox, mid - 3, yBox + 21, Col::ROW_B, Col::BORDER);
+        int nSame = (int)sel.samePhys.size();
+        g_app.scrollSame = std::max(0, std::min(g_app.scrollSame, std::max(0, nSame - pageRows)));
+        char hSame[96];
+        if (nSame > pageRows)
+            std::snprintf(hSame, sizeof(hSame), "Совпадает phys key (%d др. авто) [%d–%d]", nSame, g_app.scrollSame + 1, std::min(nSame, g_app.scrollSame + pageRows));
+        else
+            std::snprintf(hSame, sizeof(hSame), "Совпадает phys key (%d др. авто)", nSame);
+        DrawTextUtf8(hdc, x0 + 18, yBox + 4, hSame, g_app.fnt8B, Col::SLIDER_POS);
+        if (nSame > pageRows) {
+            DrawButton(hdc, BTN_SAME_UP, mid - 52, yBox + 2, mid - 30, yBox + 19, "▲", Col::BORDER, g_app.scrollSame > 0 ? Col::TEXT : Col::DIM, g_app.fnt7B);
+            DrawButton(hdc, BTN_SAME_DN, mid - 27, yBox + 2, mid - 6,  yBox + 19, "▼", Col::BORDER, (g_app.scrollSame + pageRows < nSame) ? Col::TEXT : Col::DIM, g_app.fnt7B);
+        }
+        int yL = yBox + 25;
+        if (g_app.dbs.profCars.empty()) DrawTextUtf8(hdc, x0 + 18, yL, "Укажи файл VLT-базы через «Файл VLT-базы...» сверху", g_app.fnt8, Col::DIM);
+        else if (nSame == 0) DrawTextUtf8(hdc, x0 + 18, yL, "У других авто такой же phys key не найден", g_app.fnt8, Col::DIM);
+        else {
+            for (int i = g_app.scrollSame; i < std::min(nSame, g_app.scrollSame + pageRows); ++i) {
+                const auto& m = sel.samePhys[i];
+                std::string pre = std::to_string(i + 1) + ". " + m.carName + " — " + m.stage + " — ";
+                std::string suf = (m.cnt > 1) ? (" (" + std::to_string(m.cnt) + "x)") : "";
+                DrawStageBrandText(hdc, x0 + 18, yL, pre, m.brand, suf, m.isRawBrand, false, Col::TEXT, mid - 8);
+                yL += 16;
+            }
+        }
+
+        DrawBox(hdc, mid + 3, yBox, x0 + W - 12, yEnd, Col::BG, Col::BORDER);
+        DrawBox(hdc, mid + 3, yBox, x0 + W - 12, yBox + 21, Col::ROW_B, Col::BORDER);
+        int nDiff = (int)sel.diffPhys.size();
+        g_app.scrollDiff = std::max(0, std::min(g_app.scrollDiff, std::max(0, nDiff - pageRows)));
+        char hDiff[96];
+        if (nDiff > pageRows)
+            std::snprintf(hDiff, sizeof(hDiff), "Только brandHash, ≠ phys key (%d) [%d–%d]", nDiff, g_app.scrollDiff + 1, std::min(nDiff, g_app.scrollDiff + pageRows));
+        else
+            std::snprintf(hDiff, sizeof(hDiff), "Только brandHash, ≠ phys key (%d др. авто)", nDiff);
+        DrawTextUtf8(hdc, mid + 9, yBox + 4, hDiff, g_app.fnt8B, Col::SLIDER_ACC);
+        if (nDiff > pageRows) {
+            DrawButton(hdc, BTN_DIFF_UP, x0 + W - 62, yBox + 2, x0 + W - 40, yBox + 19, "▲", Col::BORDER, g_app.scrollDiff > 0 ? Col::TEXT : Col::DIM, g_app.fnt7B);
+            DrawButton(hdc, BTN_DIFF_DN, x0 + W - 37, yBox + 2, x0 + W - 16, yBox + 19, "▼", Col::BORDER, (g_app.scrollDiff + pageRows < nDiff) ? Col::TEXT : Col::DIM, g_app.fnt7B);
+        }
+        int yR = yBox + 25;
+        if (g_app.dbs.profCars.empty()) DrawTextUtf8(hdc, mid + 9, yR, "Укажи файл VLT-базы через «Файл VLT-базы...» сверху", g_app.fnt8, Col::DIM);
+        else if (nDiff == 0) DrawTextUtf8(hdc, mid + 9, yR, "Расхождений (тот же этап+бренд, другой phys) нет", g_app.fnt8, Col::DIM);
+        else {
+            for (int i = g_app.scrollDiff; i < std::min(nDiff, g_app.scrollDiff + pageRows); ++i) {
+                const auto& m = sel.diffPhys[i];
+                std::string ln = std::to_string(i + 1) + ". " + m.carName + "  [phys=" + m.phys + "]";
+                DrawClippedUtf8(hdc, mid + 9, yR, x0 + W - 16, yR + 16, ln, g_app.fnt8, Col::SCULPT_VAL);
+                yR += 16;
+            }
+        }
+        return;
     }
 
-    int yRow = yHdr + hdrH, rowH = 15;
+    // ========================================================================
+    // Sub-mode 1: Dedicated Safe Part Installer (Performance vs Visual/Aero)
+    // ========================================================================
+    int leftX1 = x0 + 12, leftX2 = x0 + 308;
+    int rightX1 = leftX2 + 8, rightX2 = x0 + W - 12;
+    int topY = y0 + 27, botY = y0 + H - 36;
+
+    // Left panel: 10 slots split into Performance (0..6) & Visual/Aero (7..9)
+    DrawBox(hdc, leftX1, topY, leftX2, botY, Col::BG, Col::BORDER);
+    DrawBox(hdc, leftX1, topY, leftX2, topY + 20, Col::ROW_B, Col::BORDER);
+    DrawTextUtf8(hdc, leftX1 + 8, topY + 4, "ПЕРФОМАНС (безопасная установка)", g_app.fnt7B, Col::SLIDER_POS);
+
+    int ySlot = topY + 22;
     for (int r = 0; r < NUM_INSPECT_SLOTS; ++r) {
+        if (r == 7) {
+            DrawBox(hdc, leftX1, ySlot + 2, leftX2, ySlot + 22, Col::ROW_B, Col::BORDER);
+            DrawTextUtf8(hdc, leftX1 + 8, ySlot + 6, "ВИЗУАЛ / АЭРО (проверка БД 0077F2E0)", g_app.fnt7B, Col::SLIDER_ACC);
+            ySlot += 24;
+        }
         const DetailRowView& it = g_app.detailRows[r];
         bool isSel = (r == g_app.selectedDetailRow);
-        DrawBox(hdc, xC[0], yRow, xC[8], yRow + rowH, isSel ? Col::ROW_SEL : ((r % 2 == 0) ? Col::ROW_A : Col::ROW_B), isSel ? Col::NUM : Col::GRID);
-        for (int i = 1; i < 8; ++i) DrawLine(hdc, xC[i], yRow, xC[i], yRow + rowH, Col::GRID);
-
-        char sBuf[16]; std::snprintf(sBuf, sizeof(sBuf), "#%03d", it.slotNum);
-        DrawTextUtf8(hdc, xC[0] + 4, yRow + 1, sBuf, g_app.fnt8B, isSel ? Col::NUM : Col::SYM);
-        DrawTextUtf8(hdc, xC[1] + 4, yRow + 1, it.name, isSel ? g_app.fnt8B : g_app.fnt8, Col::TEXT);
-
-        bool pending = isSel && g_app.browseIdx >= 0 && (uint32_t)g_app.browseIdx != it.idx;
-        char iBuf[24]; std::snprintf(iBuf, sizeof(iBuf), pending ? "%u/%u*" : "%u/%u", it.viewIdx, it.mCount);
-        DrawTextUtf8(hdc, xC[2] + 4, yRow + 1, iBuf, pending ? g_app.fnt8B : g_app.fnt8,
-                     pending ? Col::SLIDER_ACC : (it.viewIdx > 0 ? Col::TEXT : Col::DIM));
-
-        COLORREF lblCol = (it.viewIdx > 0) ? Col::SCULPT_VAL : Col::DIM;
-        DrawStageBrandText(hdc, xC[3] + 4, yRow + 1, it.stageName + " — ", it.brandName, "", it.isRawBrand, it.viewIdx > 0, lblCol, xC[4] - 2);
-        DrawTextUtf8(hdc, xC[4] + 4, yRow + 1, it.hasPhys ? it.physHex : "—", g_app.fnt8, it.hasPhys ? Col::NUM : Col::DIM);
-        DrawTextUtf8(hdc, xC[5] + 4, yRow + 1, !it.brandHash.empty() ? it.brandHash : "—", g_app.fnt8, !it.brandHash.empty() ? Col::SYM : Col::DIM);
-
-        size_t nSame = it.samePhys.size(), nDiff = it.diffPhys.size();
-        std::string sSame = g_app.dbs.profCars.empty() ? "нет базы" : (nSame > 0 ? (std::to_string(nSame) + " др. авто") : "уникально");
-        std::string sDiff = (nDiff > 0) ? (std::to_string(nDiff) + " др. авто (≠phys)") : "—";
-        DrawTextUtf8(hdc, xC[6] + 4, yRow + 1, sSame, nSame > 0 ? g_app.fnt8B : g_app.fnt8, nSame > 0 ? Col::SLIDER_POS : Col::DIM);
-        DrawTextUtf8(hdc, xC[7] + 4, yRow + 1, sDiff, nDiff > 0 ? g_app.fnt8B : g_app.fnt8, nDiff > 0 ? Col::SLIDER_ACC : Col::DIM);
-        yRow += rowH;
+        DrawBox(hdc, leftX1 + 2, ySlot, leftX2 - 2, ySlot + 24, isSel ? Col::ROW_SEL : ((r % 2 == 0) ? Col::ROW_A : Col::ROW_B), isSel ? Col::NUM : Col::GRID);
+        DrawTextUtf8(hdc, leftX1 + 8, ySlot + 5, it.name, isSel ? g_app.fnt8B : g_app.fnt8, Col::TEXT);
+        std::string stTxt = it.stageName + " (" + std::to_string(it.idx) + "/" + std::to_string(it.mCount) + ")";
+        DrawClippedUtf8(hdc, leftX1 + 122, ySlot + 5, leftX2 - 8, ySlot + 21, stTxt, it.idx > 0 ? g_app.fnt8B : g_app.fnt8, it.idx > 0 ? Col::SCULPT_VAL : Col::DIM);
+        ySlot += 26;
     }
 
-    // Selected bar with [◄] [Установить] [►]
-    int yBar = yRow + 4;
-    DrawBox(hdc, x0 + 12, yBar, x0 + W - 12, yBar + 23, Col::HEADER_BG, Col::BORDER);
+    // Right panel: Direct clickable list of all parts in selected slot
     const DetailRowView& sel = g_app.detailRows[g_app.selectedDetailRow];
-    bool canInst = (g_app.bridge.isConnected() && g_app.shmCopy.activeBpAddr != 0);
-    bool isPend  = (g_app.browseIdx >= 0 && (uint32_t)g_app.browseIdx != sel.idx);
-    COLORREF instCol = (!canInst) ? Col::DIM : (isPend ? Col::SLIDER_ACC : Col::SLIDER_POS);
+    const ShmInspectSlotCatalog& sc = g_app.shmCopy.inspectSlots[g_app.selectedDetailRow];
+    std::string canonH = ProStreetMeta::canonicalCarHash(g_app.shmCopy.baseHash);
+    bool hasLiveCat = (std::strcmp(g_app.shmCopy.catalogCarHash, canonH.c_str()) == 0) && (sc.meta.w1 != 0) && (sc.meta.mCount > 0);
+    int totalItems = (int)sel.mCount;
+    int selectedTarget = (g_app.browseIdx >= 0 && g_app.browseIdx < totalItems) ? g_app.browseIdx : (int)sel.idx;
 
-    DrawButton(hdc, BTN_PART_PREV,    x0 + W - 144, yBar + 2, x0 + W - 122, yBar + 21, "◄");
-    DrawButton(hdc, BTN_PART_INSTALL, x0 + W - 119, yBar + 2, x0 + W - 40,  yBar + 21, "Установить", instCol, canInst ? (isPend ? Col::SLIDER_ACC : Col::TEXT) : Col::DIM);
-    DrawButton(hdc, BTN_PART_NEXT,    x0 + W - 37,  yBar + 2, x0 + W - 15,  yBar + 21, "►");
+    DrawBox(hdc, rightX1, topY, rightX2, botY, Col::BG, Col::BORDER);
+    DrawBox(hdc, rightX1, topY, rightX2, topY + 22, Col::ROW_B, Col::BORDER);
+    char rHdr[128];
+    std::snprintf(rHdr, sizeof(rHdr), "Каталог: %s (%d вариантов) — кликни для выбора", sel.name.c_str(), totalItems);
+    DrawTextUtf8(hdc, rightX1 + 8, topY + 4, rHdr, g_app.fnt8B, Col::NUM);
 
-    char preH[128], sufH[128];
-    std::snprintf(preH, sizeof(preH), "#%03d [%s]: %s — ", sel.slotNum, sel.name.c_str(), sel.stageName.c_str());
-    if (isPend)
-        std::snprintf(sufH, sizeof(sufH), " (выбор %u / уст. %u из %u) | phys=%s | brand=%s",
-                      sel.viewIdx, sel.idx, sel.mCount, sel.hasPhys ? sel.physHex.c_str() : "—", !sel.brandHash.empty() ? sel.brandHash.c_str() : "—");
-    else
-        std::snprintf(sufH, sizeof(sufH), " (уст. %u/%u) | phys=%s | brand=%s",
-                      sel.idx, sel.mCount, sel.hasPhys ? sel.physHex.c_str() : "—", !sel.brandHash.empty() ? sel.brandHash.c_str() : "—");
-    DrawStageBrandText(hdc, x0 + 18, yBar + 5, preH, sel.brandName, sufH, sel.isRawBrand, true, Col::NUM, x0 + W - 150);
-
-    // Two scrollable match panels (mouse wheel + ▲/▼)
-    int yBox = yBar + 25, yEnd = y0 + H - 6, mid = x0 + W / 2;
-    const int pageRows = 8;
-
-    // Left: Same phys key
-    DrawBox(hdc, x0 + 12, yBox, mid - 3, yEnd, Col::BG, Col::BORDER);
-    DrawBox(hdc, x0 + 12, yBox, mid - 3, yBox + 21, Col::ROW_B, Col::BORDER);
-    int nSame = (int)sel.samePhys.size();
-    g_app.scrollSame = std::max(0, std::min(g_app.scrollSame, std::max(0, nSame - pageRows)));
-    char hSame[96];
-    if (nSame > pageRows)
-        std::snprintf(hSame, sizeof(hSame), "Совпадает phys key (%d др. авто) [%d–%d]", nSame, g_app.scrollSame + 1, std::min(nSame, g_app.scrollSame + pageRows));
-    else
-        std::snprintf(hSame, sizeof(hSame), "Совпадает phys key (%d др. авто)", nSame);
-    DrawTextUtf8(hdc, x0 + 18, yBox + 4, hSame, g_app.fnt8B, Col::SLIDER_POS);
-    if (nSame > pageRows) {
-        DrawButton(hdc, BTN_SAME_UP, mid - 52, yBox + 2, mid - 30, yBox + 19, "▲", Col::BORDER, g_app.scrollSame > 0 ? Col::TEXT : Col::DIM, g_app.fnt7B);
-        DrawButton(hdc, BTN_SAME_DN, mid - 27, yBox + 2, mid - 6,  yBox + 19, "▼", Col::BORDER, (g_app.scrollSame + pageRows < nSame) ? Col::TEXT : Col::DIM, g_app.fnt7B);
+    const int visRows = 13;
+    g_app.scrollInstallList = std::max(0, std::min(g_app.scrollInstallList, std::max(0, totalItems - visRows)));
+    if (totalItems > visRows) {
+        DrawButton(hdc, BTN_INST_LIST_UP, rightX2 - 54, topY + 2, rightX2 - 30, topY + 20, "▲", Col::BORDER, g_app.scrollInstallList > 0 ? Col::TEXT : Col::DIM, g_app.fnt7B);
+        DrawButton(hdc, BTN_INST_LIST_DN, rightX2 - 27, topY + 2, rightX2 - 4,  topY + 20, "▼", Col::BORDER, (g_app.scrollInstallList + visRows < totalItems) ? Col::TEXT : Col::DIM, g_app.fnt7B);
     }
-    int yL = yBox + 25;
-    if (g_app.dbs.profCars.empty()) DrawTextUtf8(hdc, x0 + 18, yL, "Укажи файл VLT-базы через «Файл VLT-базы...» сверху", g_app.fnt8, Col::DIM);
-    else if (nSame == 0) DrawTextUtf8(hdc, x0 + 18, yL, "У других авто такой же phys key не найден", g_app.fnt8, Col::DIM);
-    else {
-        for (int i = g_app.scrollSame; i < std::min(nSame, g_app.scrollSame + pageRows); ++i) {
-            const auto& m = sel.samePhys[i];
-            std::string pre = std::to_string(i + 1) + ". " + m.carName + " — " + m.stage + " — ";
-            std::string suf = (m.cnt > 1) ? (" (" + std::to_string(m.cnt) + "x)") : "";
-            DrawStageBrandText(hdc, x0 + 18, yL, pre, m.brand, suf, m.isRawBrand, false, Col::TEXT, mid - 8);
-            yL += 16;
+
+    int yItem = topY + 25;
+    if (totalItems == 0) {
+        DrawTextUtf8(hdc, rightX1 + 10, yItem + 8, "Нет данных каталога для этого слота (дождись подключения к авто)", g_app.fnt8, Col::DIM);
+    } else {
+        const ProfileCarEntry* dbCar = g_app.dbs.getProfileCar(g_app.shmCopy.baseHash);
+        const ProfileSlotEntry* dbSlot = nullptr;
+        if (dbCar) {
+            auto its = dbCar->slots.find(sel.key);
+            if (its != dbCar->slots.end()) dbSlot = &its->second;
+        }
+        for (int k = g_app.scrollInstallList; k < std::min(totalItems, g_app.scrollInstallList + visRows); ++k) {
+            bool isInstalled = ((uint32_t)k == sel.idx);
+            bool isChosen    = (k == selectedTarget);
+            COLORREF bg = isChosen ? Col::ROW_SEL : ((k % 2 == 0) ? Col::ROW_A : Col::ROW_B);
+            COLORREF bd = isChosen ? Col::SLIDER_ACC : (isInstalled ? Col::SLIDER_POS : Col::GRID);
+            DrawBox(hdc, rightX1 + 3, yItem, rightX2 - 3, yItem + 20, bg, bd);
+
+            std::string stN = "—", brN = "—", phN = "—";
+            bool rawBr = false;
+            if (hasLiveCat && k < MAX_PART_ITEMS) {
+                const ShmPartItem& pi = sc.items[k];
+                auto dec = ProStreetMeta::decodeStageAndBrand(
+                    sel.slotNum, (uint32_t)k, sel.mCount,
+                    pi.hasMeta3EF != 0, pi.exactStage, pi.cfgInStage, pi.brandHash, &g_app.dbs.profBrandNames
+                );
+                stN = dec.stageName; brN = dec.brandName; rawBr = dec.isRawBrand;
+                if (pi.hasPhys) phN = ProStreetMeta::toHex8(pi.physKey);
+            } else if (dbSlot) {
+                auto iti = dbSlot->items.find(k);
+                if (iti != dbSlot->items.end()) {
+                    stN = iti->second.stage; brN = iti->second.brand;
+                    rawBr = ProStreetMeta::isRawHex8(brN);
+                    if (!iti->second.phys.empty()) phN = iti->second.phys;
+                }
+            }
+
+            char idxStr[16]; std::snprintf(idxStr, sizeof(idxStr), "#%02d", k);
+            DrawTextUtf8(hdc, rightX1 + 8, yItem + 3, idxStr, g_app.fnt8B, isChosen ? Col::SLIDER_ACC : Col::DIM);
+            if (isInstalled) {
+                DrawTextUtf8(hdc, rightX1 + 38, yItem + 3, "[УСТ]", g_app.fnt7B, Col::SLIDER_POS);
+            }
+            DrawStageBrandText(hdc, rightX1 + 78, yItem + 3, stN + " — ", brN, "", rawBr, isChosen || isInstalled,
+                               isInstalled ? Col::SLIDER_POS : Col::TEXT, rightX2 - 96);
+            DrawTextUtf8(hdc, rightX2 - 90, yItem + 3, phN, g_app.fnt8, (phN != "—") ? Col::NUM : Col::DIM);
+            yItem += 21;
         }
     }
 
-    // Right: Same brandHash, different phys key
-    DrawBox(hdc, mid + 3, yBox, x0 + W - 12, yEnd, Col::BG, Col::BORDER);
-    DrawBox(hdc, mid + 3, yBox, x0 + W - 12, yBox + 21, Col::ROW_B, Col::BORDER);
-    int nDiff = (int)sel.diffPhys.size();
-    g_app.scrollDiff = std::max(0, std::min(g_app.scrollDiff, std::max(0, nDiff - pageRows)));
-    char hDiff[96];
-    if (nDiff > pageRows)
-        std::snprintf(hDiff, sizeof(hDiff), "Только brandHash, ≠ phys key (%d) [%d–%d]", nDiff, g_app.scrollDiff + 1, std::min(nDiff, g_app.scrollDiff + pageRows));
-    else
-        std::snprintf(hDiff, sizeof(hDiff), "Только brandHash, ≠ phys key (%d др. авто)", nDiff);
-    DrawTextUtf8(hdc, mid + 9, yBox + 4, hDiff, g_app.fnt8B, Col::SLIDER_ACC);
-    if (nDiff > pageRows) {
-        DrawButton(hdc, BTN_DIFF_UP, x0 + W - 62, yBox + 2, x0 + W - 40, yBox + 19, "▲", Col::BORDER, g_app.scrollDiff > 0 ? Col::TEXT : Col::DIM, g_app.fnt7B);
-        DrawButton(hdc, BTN_DIFF_DN, x0 + W - 37, yBox + 2, x0 + W - 16, yBox + 19, "▼", Col::BORDER, (g_app.scrollDiff + pageRows < nDiff) ? Col::TEXT : Col::DIM, g_app.fnt7B);
-    }
-    int yR = yBox + 25;
-    if (g_app.dbs.profCars.empty()) DrawTextUtf8(hdc, mid + 9, yR, "Укажи файл VLT-базы через «Файл VLT-базы...» сверху", g_app.fnt8, Col::DIM);
-    else if (nDiff == 0) DrawTextUtf8(hdc, mid + 9, yR, "Расхождений (тот же этап+бренд, другой phys) нет", g_app.fnt8, Col::DIM);
-    else {
-        for (int i = g_app.scrollDiff; i < std::min(nDiff, g_app.scrollDiff + pageRows); ++i) {
-            const auto& m = sel.diffPhys[i];
-            std::string ln = std::to_string(i + 1) + ". " + m.carName + "  [phys=" + m.phys + "]";
-            DrawClippedUtf8(hdc, mid + 9, yR, x0 + W - 16, yR + 16, ln, g_app.fnt8, Col::SCULPT_VAL);
-            yR += 16;
-        }
-    }
+    // Bottom install bar
+    int barY1 = botY + 5, barY2 = y0 + H - 6;
+    bool inRace = (g_app.shmCopy.ctxMode == CTX_RACEDAY_PLAY);
+    bool canInst = (g_app.bridge.isConnected() && g_app.shmCopy.activeBpAddr != 0 && !inRace && totalItems > 0 && selectedTarget >= 0 && selectedTarget < totalItems);
+    bool isChanged = (selectedTarget != (int)sel.idx);
+    std::string note = inRace
+        ? "Внимание: во время заезда установка заблокирована — выйди в Гараж или Хаб."
+        : (g_app.selectedDetailRow >= 7
+            ? "Визуальная деталь: выполняется строгая проверка 0077F2E0 (при несовпадении установка блокируется)."
+            : "Перфоманс-деталь: атомарная запись на главном потоке + мгновенный пересчёт Дино под SEH.");
+    DrawClippedUtf8(hdc, x0 + 12, barY1 + 5, x0 + W - 210, barY2, note, g_app.fnt7, inRace ? Col::SLIDER_NEG : Col::DIM);
+    DrawButton(hdc, BTN_PART_INSTALL, x0 + W - 202, barY1, x0 + W - 12, barY2,
+               isChanged ? "Установить выбранную деталь" : "Переустановить текущую",
+               canInst ? (isChanged ? Col::SLIDER_POS : Col::NUM) : Col::DIM,
+               canInst ? Col::TEXT : Col::DIM, g_app.fnt8B);
 }
 
 static void PaintTabFormulas(HDC hdc, int x0, int y0, int W, int /*H*/) {
@@ -1377,6 +1562,7 @@ static void PaintBottomPanel(HDC hdc) {
 static void RenderAll(HDC hdc, int W, int H) {
     g_app.buttons.clear();
     g_app.sliderHits.clear();
+    g_app.sculptHits.clear();
     FillRectCol(hdc, 0, 0, W, H, Col::BG);
     PaintTopPanel(hdc);
     PaintParamTable(hdc);
@@ -1406,11 +1592,128 @@ static void ApplySliderDragAtX(int x) {
             int w = r.tx2 - r.tx1;
             if (w <= 0) return;
             float frac = std::max(0.0f, std::min(1.0f, float(x - r.tx1) / float(w)));
-            int halfTicks = (int)std::floor(frac * 40.0f - 20.0f + 0.5f);
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            int halfTicks = shift
+                ? ((int)std::floor(frac * 20.0f - 10.0f + 0.5f) * 2)
+                : (int)std::floor(frac * 40.0f - 20.0f + 0.5f);
             SendSliderHalfTicks(r.sliderIdx, halfTicks);
             return;
         }
     }
+}
+
+static void SendAutosculptZone(int slotIdx, int zoneIdx, float newVal, bool deferRecalc = false) {
+    if (slotIdx < 0 || slotIdx >= AUTOSCULPT_READ_SLOTS || zoneIdx < 0 || zoneIdx >= 10) return;
+    newVal = std::max(0.0f, std::min(1.0f, newVal));
+    g_app.shmCopy.autosculptZones[slotIdx][zoneIdx] = newVal;
+    uint32_t p2 = static_cast<uint32_t>(zoneIdx) | (deferRecalc ? (1u << 8) : 0u);
+    g_app.bridge.sendCommand(CMD_SET_AUTOSCULPT, static_cast<uint32_t>(slotIdx), p2, newVal, false);
+    InvalidateRect(g_app.hwnd, nullptr, FALSE);
+}
+
+static std::string BuildTuningPresetText() {
+    std::string out = "[statsEdps_Tuning]
+";
+    out += "car=" + std::string(g_app.shmCopy.baseHash) + "
+";
+    out += "mode=" + std::to_string(g_app.shmCopy.carMode) + "
+";
+    for (int i = 0; i < NUM_SLIDERS; ++i) {
+        char line[96];
+        std::snprintf(line, sizeof(line), "S_%08X=%.4f
+", SLIDER_DEFS[i].hash, g_app.shmCopy.sliders[i].value);
+        out += line;
+    }
+    if (g_app.shmCopy.autosculptBasePtr != 0) {
+        for (int s = 0; s < AUTOSCULPT_READ_SLOTS; ++s) {
+            for (int z = 0; z < 10; ++z) {
+                float v = g_app.shmCopy.autosculptZones[s][z];
+                if (std::fabs(v) > 0.005f) {
+                    char line[64];
+                    std::snprintf(line, sizeof(line), "AS_%d_%d=%.4f
+", s, z, v);
+                    out += line;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+static bool ApplyTuningPresetText(const std::string& text, std::string& outMsg) {
+    if (!g_app.bridge.isConnected()) { outMsg = "Нет подключения к игре"; return false; }
+    std::vector<std::pair<uint32_t, float>> slOps;
+    struct AsOp { int s, z; float v; };
+    std::vector<AsOp> asOps;
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find('
+', pos);
+        if (end == std::string::npos) end = text.size();
+        std::string ln = text.substr(pos, end - pos);
+        pos = end + 1;
+        while (!ln.empty() && (ln.back() == '' || ln.back() == ' ' || ln.back() == '	')) ln.pop_back();
+        if (ln.empty() || ln[0] == '[' || ln[0] == '#' || ln[0] == ';') continue;
+        size_t eq = ln.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = ln.substr(0, eq), v = ln.substr(eq + 1);
+        if (k.size() == 10 && k[0] == 'S' && k[1] == '_') {
+            uint32_t h = static_cast<uint32_t>(std::strtoul(k.c_str() + 2, nullptr, 16));
+            float fv = std::max(-1.0f, std::min(1.0f, std::strtof(v.c_str(), nullptr)));
+            int idx = findSliderIndexByHash(h);
+            if (idx >= 0 && g_app.shmCopy.sliders[idx].locked == 0) slOps.emplace_back(h, fv);
+        } else if (k.rfind("AS_", 0) == 0) {
+            int s = -1, z = -1;
+            if (std::sscanf(k.c_str(), "AS_%d_%d", &s, &z) == 2 &&
+                s >= 0 && s < AUTOSCULPT_READ_SLOTS && z >= 0 && z < 10) {
+                float fv = std::max(0.0f, std::min(1.0f, std::strtof(v.c_str(), nullptr)));
+                asOps.push_back({ s, z, fv });
+            }
+        }
+    }
+    if (slOps.empty() && asOps.empty()) {
+        outMsg = "В пресете не найдено ни одного доступного параметра";
+        return false;
+    }
+    for (size_t i = 0; i < slOps.size(); ++i) {
+        bool defer = (i + 1 < slOps.size()) || !asOps.empty();
+        g_app.bridge.sendCommand(CMD_SET_SLIDER, slOps[i].first, defer ? 1u : 0u, slOps[i].second, true);
+    }
+    for (size_t i = 0; i < asOps.size(); ++i) {
+        bool defer = (i + 1 < asOps.size());
+        uint32_t p2 = static_cast<uint32_t>(asOps[i].z) | (defer ? (1u << 8) : 0u);
+        g_app.bridge.sendCommand(CMD_SET_AUTOSCULPT, static_cast<uint32_t>(asOps[i].s), p2, asOps[i].v, true);
+    }
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "Пресет применён: ползунков %u, Autosculpt %u", (unsigned)slOps.size(), (unsigned)asOps.size());
+    outMsg = buf;
+    return true;
+}
+
+static bool CopyTextToClipboard(HWND hwnd, const std::string& utf8) {
+    if (!OpenClipboard(hwnd)) return false;
+    EmptyClipboard();
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, utf8.size() + 1);
+    if (hMem) {
+        void* p = GlobalLock(hMem);
+        if (p) { std::memcpy(p, utf8.c_str(), utf8.size() + 1); GlobalUnlock(hMem); }
+        SetClipboardData(CF_TEXT, hMem);
+    }
+    CloseClipboard();
+    return hMem != nullptr;
+}
+
+static std::string ReadTextFromClipboard(HWND hwnd) {
+    std::string out;
+    if (!OpenClipboard(hwnd)) return out;
+    HANDLE hData = GetClipboardData(CF_TEXT);
+    if (hData) {
+        const char* p = reinterpret_cast<const char*>(GlobalLock(hData));
+        if (p) { out = p; GlobalUnlock(hData); }
+    }
+    CloseClipboard();
+    return out;
 }
 
 static void HandleButtonClick(int id) {
@@ -1500,10 +1803,104 @@ static void HandleButtonClick(int id) {
         case BTN_RESET_SLIDERS: {
             std::string msg; bool ok = false;
             if (g_app.bridge.sendCommand(CMD_RESET_SLIDERS, 0, 0, 0.0f, true, &msg, &ok)) {
+                g_app.flashOk = ok; g_app.flashMsg = msg; g_app.flashTick = GetTickCount();
                 g_app.statusLine = "Статус: " + msg;
             }
             break;
         }
+        case BTN_SLIDERS_REVERT: {
+            if (!g_app.hasBaseSliders) {
+                g_app.flashOk = false; g_app.flashMsg = "Нет базового снимка ползунков"; g_app.flashTick = GetTickCount();
+                break;
+            }
+            std::vector<std::pair<uint32_t, float>> rev;
+            for (int i = 0; i < NUM_SLIDERS; ++i) {
+                if (g_app.shmCopy.sliders[i].locked == 0 && g_app.shmCopy.sliders[i].editable != 0) {
+                    if (std::fabs(g_app.shmCopy.sliders[i].value - g_app.baseSliderVals[i]) > 0.005f) {
+                        rev.emplace_back(SLIDER_DEFS[i].hash, g_app.baseSliderVals[i]);
+                    }
+                }
+            }
+            for (size_t i = 0; i < rev.size(); ++i) {
+                bool defer = (i + 1 < rev.size());
+                g_app.bridge.sendCommand(CMD_SET_SLIDER, rev[i].first, defer ? 1u : 0u, rev[i].second, true);
+            }
+            g_app.flashOk = true;
+            g_app.flashMsg = rev.empty() ? "Ползунки уже совпадают с базовыми" : ("Откат выполнен (" + std::to_string(rev.size()) + " шт.)");
+            g_app.flashTick = GetTickCount();
+            break;
+        }
+        case BTN_PRESET_COPY: {
+            std::string txt = BuildTuningPresetText();
+            bool ok = CopyTextToClipboard(g_app.hwnd, txt);
+            g_app.flashOk = ok;
+            g_app.flashMsg = ok ? "✓ Пресет скопирован в буфер обмена" : "✗ Не удалось открыть буфер обмена";
+            g_app.flashTick = GetTickCount();
+            break;
+        }
+        case BTN_PRESET_PASTE: {
+            std::string txt = ReadTextFromClipboard(g_app.hwnd);
+            std::string msg;
+            bool ok = ApplyTuningPresetText(txt, msg);
+            g_app.flashOk = ok;
+            g_app.flashMsg = (ok ? "✓ " : "✗ ") + msg;
+            g_app.flashTick = GetTickCount();
+            break;
+        }
+        case BTN_PRESET_SAVE: {
+            wchar_t fBuf[MAX_PATH] = L"tuning_preset.ini";
+            OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = g_app.hwnd;
+            ofn.lpstrFilter = L"Tuning Preset (*.ini;*.txt) *.ini;*.txt All Files *.* ";
+            ofn.lpstrFile = fBuf; ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrDefExt = L"ini";
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+            if (GetSaveFileNameW(&ofn)) {
+                std::ofstream ofs(fBuf, std::ios::binary);
+                std::string txt = BuildTuningPresetText();
+                if (ofs) { ofs.write(txt.data(), txt.size()); ofs.close(); }
+                g_app.flashOk = (bool)ofs;
+                g_app.flashMsg = ofs ? "✓ Пресет сохранён в файл" : "✗ Ошибка записи файла";
+                g_app.flashTick = GetTickCount();
+            }
+            break;
+        }
+        case BTN_PRESET_LOAD: {
+            wchar_t fBuf[MAX_PATH] = {};
+            OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = g_app.hwnd;
+            ofn.lpstrFilter = L"Tuning Preset (*.ini;*.txt) *.ini;*.txt All Files *.* ";
+            ofn.lpstrFile = fBuf; ofn.nMaxFile = MAX_PATH;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            if (GetOpenFileNameW(&ofn)) {
+                std::ifstream ifs(fBuf, std::ios::binary);
+                std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                std::string msg;
+                bool ok = ApplyTuningPresetText(txt, msg);
+                g_app.flashOk = ok;
+                g_app.flashMsg = (ok ? "✓ " : "✗ ") + msg;
+                g_app.flashTick = GetTickCount();
+            }
+            break;
+        }
+        case BTN_SCULPT_TAB_0: case BTN_SCULPT_TAB_1: case BTN_SCULPT_TAB_2:
+        case BTN_SCULPT_TAB_3: case BTN_SCULPT_TAB_4: case BTN_SCULPT_TAB_5:
+            g_app.activeSculptTab = id - BTN_SCULPT_TAB_0;
+            break;
+        case BTN_T2_MODE_MATCHES:
+            g_app.tab2SubMode = 0;
+            g_app.scrollSame = g_app.scrollDiff = 0;
+            break;
+        case BTN_T2_MODE_INSTALL:
+            g_app.tab2SubMode = 1;
+            g_app.scrollInstallList = 0;
+            break;
+        case BTN_INST_LIST_UP:
+            g_app.scrollInstallList = std::max(0, g_app.scrollInstallList - 5);
+            break;
+        case BTN_INST_LIST_DN:
+            g_app.scrollInstallList += 5;
+            break;
     }
     InvalidateRect(g_app.hwnd, nullptr, FALSE);
 }
@@ -1532,7 +1929,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     g_app.activeBaseHash = bh;
                     g_app.activeModeKey  = mk;
                     g_app.browseIdx = -1;
-                    g_app.scrollSame = g_app.scrollDiff = 0;
+                    g_app.scrollSame = g_app.scrollDiff = g_app.scrollInstallList = 0;
+                    g_app.hasBaseSliders = false;
                     if (carChg && g_app.shmCopy.hasValidSnap) {
                         std::memcpy(g_app.tempInitVals.data(), g_app.shmCopy.curVals, sizeof(float) * 21);
                         g_app.hasTempInit = true;
@@ -1547,6 +1945,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         g_app.statusLine = "Статус: Модели нет в базе стока (используется временный снимок).";
                     }
                 }
+            }
+            if (!g_app.hasBaseSliders && g_app.shmCopy.sliderSource != SLIDER_SRC_NONE) {
+                bool anyVal = false;
+                for (int i = 0; i < NUM_SLIDERS; ++i) {
+                    g_app.baseSliderVals[i] = g_app.shmCopy.sliders[i].value;
+                    if (g_app.shmCopy.sliders[i].hasValue) anyVal = true;
+                }
+                if (anyVal) g_app.hasBaseSliders = true;
             }
             if (dirty) {
                 uint64_t dh = 1469598103934665603ULL;
@@ -1602,20 +2008,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
             }
 
-            // Tab 1 sliders
+            // Tab 1 sliders & Autosculpt zone tiles
             if (g_app.activeTab == 1) {
+                bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                int stepH = shift ? 2 : 1; // 1 = 0.5 шага, 2 = 1.0 шага
                 for (const auto& r : g_app.sliderHits) {
                     if (y >= r.y1 && y <= r.y2) {
                         if (!isRight && x >= r.capL1 && x <= r.capL2) {
                             float v = g_app.shmCopy.sliders[r.sliderIdx].value;
                             int curH = (int)std::lround(v * 20.0f);
-                            SendSliderHalfTicks(r.sliderIdx, curH - 1);
+                            SendSliderHalfTicks(r.sliderIdx, curH - stepH);
                             return 0;
                         }
                         if (!isRight && x >= r.capR1 && x <= r.capR2) {
                             float v = g_app.shmCopy.sliders[r.sliderIdx].value;
                             int curH = (int)std::lround(v * 20.0f);
-                            SendSliderHalfTicks(r.sliderIdx, curH + 1);
+                            SendSliderHalfTicks(r.sliderIdx, curH + stepH);
                             return 0;
                         }
                         if (x >= r.tx1 && x <= r.tx2) {
@@ -1630,15 +2038,75 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         }
                     }
                 }
+                for (const auto& z : g_app.sculptHits) {
+                    if (PtInRect(&z.rc, pt)) {
+                        if (isRight) {
+                            SendAutosculptZone(z.slotIdx, z.zoneIdx, 0.0f);
+                        } else {
+                            float cur = g_app.shmCopy.autosculptZones[z.slotIdx][z.zoneIdx];
+                            float step = shift ? 0.10f : 0.05f;
+                            float nv = cur + step;
+                            if (nv > 1.001f) nv = 0.0f;
+                            SendAutosculptZone(z.slotIdx, z.zoneIdx, nv);
+                        }
+                        return 0;
+                    }
+                }
             }
 
-            // Tab 2 & Tab 4: 10-row slot selection (y = 523+26+22+16 .. +150 = 587..737)
-            if (!isRight && (g_app.activeTab == 2 || g_app.activeTab == 4)) {
+            // Tab 2 (sub-mode 0: 10-row table | sub-mode 1: left slot list + right catalog list) & Tab 4
+            if (!isRight && g_app.activeTab == 2) {
+                int bodyY = 523 + 26;
+                if (g_app.tab2SubMode == 0) {
+                    int tableTop = bodyY + 25 + 16;
+                    if (x >= 20 && x <= WIN_W - 20 && y >= tableTop && y < tableTop + NUM_INSPECT_SLOTS * 15) {
+                        g_app.selectedDetailRow = (y - tableTop) / 15;
+                        g_app.browseIdx = -1;
+                        g_app.scrollSame = g_app.scrollDiff = 0;
+                        g_app.rebuildDetailRows();
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                } else {
+                    int topY = bodyY + 27;
+                    // Left column: slots 0..6 (Performance) and 7..9 (Visual/Aero)
+                    if (x >= 20 && x <= 316) {
+                        int ySlot = topY + 22;
+                        for (int r = 0; r < NUM_INSPECT_SLOTS; ++r) {
+                            if (r == 7) ySlot += 24;
+                            if (y >= ySlot && y < ySlot + 24) {
+                                g_app.selectedDetailRow = r;
+                                g_app.browseIdx = -1;
+                                g_app.scrollInstallList = 0;
+                                g_app.rebuildDetailRows();
+                                InvalidateRect(hwnd, nullptr, FALSE);
+                                return 0;
+                            }
+                            ySlot += 26;
+                        }
+                    }
+                    // Right column: catalog items
+                    if (x >= 324 && x <= WIN_W - 20) {
+                        int yItem = topY + 25;
+                        const DetailRowView& sel = g_app.detailRows[g_app.selectedDetailRow];
+                        int totalItems = (int)sel.mCount;
+                        for (int k = g_app.scrollInstallList; k < std::min(totalItems, g_app.scrollInstallList + 13); ++k) {
+                            if (y >= yItem && y < yItem + 20) {
+                                g_app.browseIdx = k;
+                                g_app.rebuildDetailRows();
+                                InvalidateRect(hwnd, nullptr, FALSE);
+                                return 0;
+                            }
+                            yItem += 21;
+                        }
+                    }
+                }
+            }
+            if (!isRight && g_app.activeTab == 4) {
                 int tableTop = 523 + 26 + 22 + 16;
                 if (x >= 20 && x <= WIN_W - 20 && y >= tableTop && y < tableTop + NUM_INSPECT_SLOTS * 15) {
                     g_app.selectedDetailRow = (y - tableTop) / 15;
                     g_app.browseIdx = -1;
-                    g_app.scrollSame = g_app.scrollDiff = 0;
                     g_app.rebuildDetailRows();
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
@@ -1656,11 +2124,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
 
         case WM_MOUSEWHEEL: {
+            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hwnd, &pt);
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             if (g_app.activeTab == 1) {
-                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-                ScreenToClient(hwnd, &pt);
-                int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                int dHalf = (delta > 0) ? 1 : -1;
+                int dHalf = (delta > 0 ? 1 : -1) * (shift ? 2 : 1);
                 for (const auto& r : g_app.sliderHits) {
                     if (pt.y >= r.y1 && pt.y <= r.y2 && pt.x >= r.tx1 - 166 && pt.x <= r.capR2 + 6) {
                         float v = g_app.shmCopy.sliders[r.sliderIdx].value;
@@ -1669,14 +2138,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         return 0;
                     }
                 }
+                for (const auto& z : g_app.sculptHits) {
+                    if (PtInRect(&z.rc, pt)) {
+                        float cur = g_app.shmCopy.autosculptZones[z.slotIdx][z.zoneIdx];
+                        float step = (delta > 0 ? 1.0f : -1.0f) * (shift ? 0.10f : 0.05f);
+                        SendAutosculptZone(z.slotIdx, z.zoneIdx, cur + step);
+                        return 0;
+                    }
+                }
             } else if (g_app.activeTab == 2) {
-                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-                ScreenToClient(hwnd, &pt);
-                int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 int step = (delta > 0) ? -2 : 2;
-                if (pt.y >= 760) {
+                if (g_app.tab2SubMode == 0 && pt.y >= 760) {
                     if (pt.x < WIN_W / 2) g_app.scrollSame = std::max(0, g_app.scrollSame + step);
                     else                  g_app.scrollDiff = std::max(0, g_app.scrollDiff + step);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (g_app.tab2SubMode == 1 && pt.x >= 324 && pt.y >= 570) {
+                    g_app.scrollInstallList = std::max(0, g_app.scrollInstallList + step);
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
             }
