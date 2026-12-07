@@ -1109,7 +1109,7 @@ static bool InstallAllHooks() {
     // 14. Hook nfs.exe+27456B (7B: mov eax, [esp+0xAC]) — активная машина игрока в Race Day Хабе!
     uint32_t st14 = e.curAddr();
     e.emitCallHandler(reinterpret_cast<void*>(&OnHubCarLoaded));
-    e.b(0x8B); e.b(0x84); e.b(0x24); e.d(0x000000ACu); // mov eax, [esp+000000AC]
+    e.b(0x8B); e.b(0x84); e.b(0x24); e.u32(0x000000ACu); // mov eax, [esp+000000AC]
     e.jmpRel(g_nfsBase + 0x274572u);
 
     bool ok = true;
