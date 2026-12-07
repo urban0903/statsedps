@@ -23,6 +23,7 @@ static constexpr int NUM_SLIDERS       = 30;
 static constexpr int NUM_UPGRADE_PARTS = 8;
 static constexpr int NUM_INSPECT_SLOTS = 10;
 static constexpr int MAX_PART_ITEMS    = 32;
+static constexpr int MAX_GARAGE_CARS   = 32;
 static constexpr int AUTOSCULPT_READ_SLOTS = 14;
 static constexpr int AUTOSCULPT_ZONES  = 11;
 
@@ -54,6 +55,7 @@ enum IpcCommandType : uint32_t {
     CMD_SYNC_KNOWN_CAR_TYPE = 5, // param1 = canonHashU32, param2 = bpCarType
     CMD_RESET_SLIDERS       = 6, // zero all unlocked sliders in Career + BP + TuningData + UI
     CMD_SET_AUTOSCULPT      = 7, // param1 = sculptSlot (0..13), param2 = zone (0..9) | (deferRecalc<<8), fparam = 0..1
+    CMD_SELECT_GARAGE_CAR   = 8, // param1 = garageIdx (0..31), param2 = 0 (lock) | 1 (auto)
 };
 
 #pragma pack(push, 1)
@@ -105,6 +107,17 @@ struct ShmInspectSlotMeta {
 struct ShmInspectSlotCatalog {
     ShmInspectSlotMeta meta;
     ShmPartItem        items[MAX_PART_ITEMS];
+};
+
+struct ShmGarageCarItem {
+    uint32_t careerEntry;
+    uint32_t carHandle;
+    uint32_t bpSlot;
+    uint32_t custRec;
+    uint32_t ctHash;
+    uint32_t pvehArg;
+    uint32_t carMode;
+    char     canonHash[12];
 };
 
 struct ShmSharedState {
@@ -172,6 +185,13 @@ struct ShmSharedState {
     uint32_t inspectW1[NUM_INSPECT_SLOTS];
     uint32_t inspectW2[NUM_INSPECT_SLOTS];
     uint32_t inspectIdx[NUM_INSPECT_SLOTS];
+
+    // Full player career garage list (for Race Day Hub & Garage car switching)
+    uint32_t garageCarCount;
+    int32_t  selectedGarageIdx;
+    uint8_t  manualGarageLock;
+    uint8_t  padG[3];
+    ShmGarageCarItem garageCars[MAX_GARAGE_CARS];
 
     // --- Catalog state (seqlock, updated only when car or w1 changes) ---
     volatile uint32_t catalogSeq;

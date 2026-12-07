@@ -52,6 +52,8 @@ static HHOOK   g_hMsgHook   = nullptr;
 static HANDLE  g_hMtDoneEvt = nullptr;
 static std::atomic<int> g_mtPending{0};
 static volatile uint32_t g_inSelfDynoRecalc = 0;
+static volatile uint32_t g_inSelfBuildBp    = 0;
+alignas(16) static uint8_t g_synthBpBuf[0x2800] = {};
 
 // Captured exact pvehArg passed to 00402380 (Attrib::Instance ctor) for live Dyno recalc
 static volatile uint32_t g_lastPvehArg   = 0;
@@ -64,7 +66,8 @@ struct MainThreadJob {
         JOB_FIND_PACKED16 = 2,
         JOB_WRITE_SLIDERS_AND_RECALC = 3,
         JOB_INSTALL_PART_AND_RECALC = 4,
-        JOB_SET_AUTOSCULPT_AND_RECALC = 5
+        JOB_SET_AUTOSCULPT_AND_RECALC = 5,
+        JOB_BUILD_CAREER_BP_AND_RECALC = 6
     };
     struct SliderWriteOp {
         uint32_t hash = 0;
@@ -85,6 +88,7 @@ struct MainThreadJob {
     uint32_t feSlot = 0;
     uint32_t targetW1 = 0;
     uint32_t targetIdx = 0;
+    uint32_t targetPhysKey = 0;
     uint16_t curPacked = 0xFFFFu;
     bool     found = false;
     uint16_t outPacked = 0xFFFFu;
@@ -120,6 +124,10 @@ struct MainThreadJob {
     uint32_t      sculptSlot = 0;
     uint32_t      sculptZone = 0;
     float         sculptVal  = 0.0f;
+    // For JOB_BUILD_CAREER_BP_AND_RECALC
+    uint32_t      buildCareerEntry = 0;
+    uint32_t      buildBpSlot      = 0;
+    bool          outBuildOk       = false;
 };
 static MainThreadJob g_mtJob;
 
@@ -617,6 +625,7 @@ extern "C" void __cdecl OnAttribInstCtor(HookRegs* r) {
 // Hook at nfs.exe+133D88 (FECarCareerEntry::BuildBlueprint ПОСЛЕ call 0078A640):
 // EDI = FECarCareerEntry*, ESI = полностью заполненный Blueprint*, [esp+8]=retAddr, [esp+C]=bpSlot!
 extern "C" void __cdecl OnCareerBuildBp(HookRegs* r) {
+    if (g_inSelfBuildBp != 0) return;
     uint32_t entry     = r->edi;
     uint32_t bp        = r->esi;
     uint32_t retAddr   = SafeReadU32(r->esp_orig + 0x08u);
@@ -656,6 +665,78 @@ extern "C" void __cdecl OnCareerBuildBp(HookRegs* r) {
         } else {
             g_monCtxMode = CTX_GARAGE;
         }
+    }
+    if (g_hCmdEvent) SetEvent(g_hCmdEvent);
+}
+
+// Hook #14 at nfs.exe+27456B (0x0067456B, 7B: mov eax,[esp+0xAC]) — СРАЗУ после call 0078A640 в Race Day Хабе!
+// Проверено по hub_car_probe_v2.txt: срабатывает ТОЛЬКО для активной машины игрока при переключении гонок/машин в Хабе.
+// EBP = живой Blueprint* игрока в Хабе, [ESP+0x14] = pvehArg, [ESP+0xA8] = carHandle.
+extern "C" void __cdecl OnHubCarLoaded(HookRegs* r) {
+    uint32_t bp = r->ebp;
+    if (!IsValidPtr(bp)) return;
+
+    uint32_t ctHash = SafeReadU32(bp);
+    if (ctHash == 0) return;
+    uint32_t mode = SafeReadU32(bp + 0x2050u);
+    if (mode > 3u) mode = 0u;
+
+    uint32_t pvehArg   = SafeReadU32(r->esp_orig + 0x14u);
+    uint32_t carHandle = SafeReadU32(r->esp_orig + 0xA8u);
+
+    uint32_t foundEntry = 0, foundHandle = 0, foundSlot = 0, foundCr = 0;
+    uint32_t userProfile = SafeReadU32(g_nfsBase + 0x6B0EACu);
+    if (IsValidPtr(userProfile)) {
+        // Сначала точный поиск по carHandle, затем фолбэк по ctHash
+        for (int pass = 0; pass < 2 && foundEntry == 0; ++pass) {
+            for (uint32_t cIdx = 0; cIdx <= 80u; ++cIdx) {
+                uint32_t entry = userProfile + 0x28B0u + cIdx * 0x1870u;
+                uint32_t h = SafeReadU32(entry);
+                if ((h & 0xFFFF0000u) != 0x3FFF0000u || h == 0x3FFF3FFFu) continue;
+                uint32_t eCt = SafeReadU32(entry + 0x17FCu);
+                if (eCt != ctHash) continue;
+                if (pass == 0 && ((carHandle & 0xFFFF0000u) != 0x3FFF0000u || h != carHandle)) continue;
+
+                uint32_t bestSl = 0, bestCr = entry + 4u;
+                for (uint32_t sl = 0; sl < 3u; ++sl) {
+                    uint32_t cr = entry + 4u + sl * 0x7B4u;
+                    if (SafeReadU32(cr + 0x7B0u) == ctHash && SafeReadU32(cr + 0x228u) == mode) {
+                        bestSl = sl;
+                        bestCr = cr;
+                        break;
+                    }
+                }
+                foundEntry  = entry;
+                foundHandle = h;
+                foundSlot   = bestSl;
+                foundCr     = bestCr;
+                break;
+            }
+        }
+    }
+
+    if (pvehArg != 0) {
+        g_lastPvehArg   = pvehArg;
+        g_lastPvehArgBp = bp;
+    }
+
+    if (foundEntry != 0 && IsValidPtr(foundCr)) {
+        PublishCareerContext(foundEntry, foundHandle, foundSlot, foundCr, bp, ctHash, mode, g_nfsBase + 0x27456Bu);
+        RecordBpCustRecLink(foundCr, bp);
+        PushBpRing(bp, foundCr, 0u);
+        g_directCustRec = foundCr;
+        g_directCustBp  = bp;
+        g_directCustSeq = g_directCustSeq + 1;
+    } else {
+        PushBpRing(bp, r->ebx, 0u);
+    }
+
+    g_directBuildBp  = bp;
+    g_directBuildSeq = g_directBuildSeq + 1;
+
+    if (g_inTuningUi == 0) {
+        g_monCtxMode    = CTX_RACEDAY_HUB;
+        g_raceDayActive = 1;
     }
     if (g_hCmdEvent) SetEvent(g_hCmdEvent);
 }
@@ -811,7 +892,7 @@ struct InlineHook {
     uint8_t  origBytes[16] = {};
     bool     installed  = false;
 };
-static constexpr int NUM_HOOKS = 13;
+static constexpr int NUM_HOOKS = 14;
 static InlineHook g_hooks[NUM_HOOKS] = {};
 
 static bool InstallPatchJump(InlineHook& hk, uint32_t addr, uint32_t stubAddr, size_t len) {
@@ -1025,6 +1106,12 @@ static bool InstallAllHooks() {
     e.callRel(g_nfsBase + 0x355040u);     // call 00755040
     e.jmpRel(g_nfsBase + 0x133D8Fu);
 
+    // 14. Hook nfs.exe+27456B (7B: mov eax, [esp+0xAC]) — активная машина игрока в Race Day Хабе!
+    uint32_t st14 = e.curAddr();
+    e.emitCallHandler(reinterpret_cast<void*>(&OnHubCarLoaded));
+    e.b(0x8B); e.b(0x84); e.b(0x24); e.d(0x000000ACu); // mov eax, [esp+000000AC]
+    e.jmpRel(g_nfsBase + 0x274572u);
+
     bool ok = true;
     ok = ok && InstallPatchJump(g_hooks[0],  g_nfsBase + 0x2851B0u, st1,  5);
     ok = ok && InstallPatchJump(g_hooks[1],  g_nfsBase + 0x1AEB55u, st2,  6);
@@ -1039,6 +1126,7 @@ static bool InstallAllHooks() {
     ok = ok && InstallPatchJump(g_hooks[10], g_nfsBase + 0x175F70u, st11, 5);
     ok = ok && InstallPatchJump(g_hooks[11], g_nfsBase + 0x1A4BE1u, st12, 5);
     ok = ok && InstallPatchJump(g_hooks[12], g_nfsBase + 0x133D88u, st13, 7);
+    ok = ok && InstallPatchJump(g_hooks[13], g_nfsBase + 0x27456Bu, st14, 7);
     if (!ok) RestoreAllHooks();
     return ok;
 }
@@ -1105,6 +1193,13 @@ struct WorkerState {
     uint32_t activeMode = 0, tuningMapSeqAtCarSwitch = 0, lastCatalogKeyHash = 0;
     uint32_t activeCareerEntry = 0;
     uint32_t activeBpSlot = 0xFFFFFFFFu;
+    ShmGarageCarItem garageCars[MAX_GARAGE_CARS] = {};
+    uint32_t garageCarCount = 0;
+    int32_t  selectedGarageIdx = -1;
+    bool     manualGarageLock = false;
+    uint32_t synthBpCustRec = 0;
+    uint32_t lastGarageEnumTick = 0;
+    uint32_t lastCareerSeqSeen = 0;
 
     std::unordered_map<std::string, std::unordered_map<uint32_t, SliderBound>> boundsCacheByKey;
     std::unordered_map<uint32_t, SliderBound> curBounds;
@@ -1699,6 +1794,24 @@ static BOOL CALLBACK FindGameWindowProc(HWND hwnd, LPARAM lParam) {
 }
 
 // Leaf SEH wrappers (no C++ objects with destructors -> safe under /EHsc)
+static bool SafeCallBuildBlueprint(uint32_t careerEntry, uint32_t bpSlot, void* outBp) {
+    if (!g_callThis2 || !IsValidPtr(careerEntry) || !outBp || bpSlot > 2u) return false;
+#if defined(_MSC_VER)
+    __try {
+#endif
+        std::memset(outBp, 0, sizeof(g_synthBpBuf));
+        g_inSelfBuildBp = 1;
+        g_callThis2(g_nfsBase + 0x133D50u, reinterpret_cast<void*>(careerEntry), bpSlot, reinterpret_cast<uint32_t>(outBp));
+        g_inSelfBuildBp = 0;
+        return (*reinterpret_cast<const uint32_t*>(outBp) != 0);
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_inSelfBuildBp = 0;
+        return false;
+    }
+#endif
+}
+
 static bool SafeCallBlueprintSetPart(uint32_t bp, uint32_t feSlot, const uint32_t dbPart[4]) {
     if (!g_callThis3 || !IsValidPtr(bp) || !dbPart) return false;
     uint32_t localPart[4];
@@ -1775,11 +1888,11 @@ static bool SafeRunDynoRecalcLeaf(uint32_t bpAddr, uint32_t pvehArg, uint32_t mo
 static void ExecuteMainThreadJob() {
     if (g_mtJob.type == MainThreadJob::JOB_FIND_PACKED16) {
         g_mtJob.found = false;
-        if (!g_callLookupPart || g_mtJob.carType0 == 0 || g_mtJob.targetIdx >= 16u) return;
+        if (!g_callLookupPart || g_mtJob.carType0 == 0 || g_mtJob.targetIdx >= static_cast<uint32_t>(MAX_PART_ITEMS)) return;
 
         int targetCat = IsValidPtr(g_mtJob.targetW1) ? ClassifyPartCategory(g_mtJob.targetW1) : -1;
 
-        auto tryABC = [&](uint32_t a, uint32_t b, uint32_t c, bool requireExactW1) -> bool {
+        auto tryABC = [&](uint32_t a, uint32_t b, uint32_t c, int passMode) -> bool {
             uint32_t tmp[4] = { 0, 0, 0, 0 };
             if (!SafeCallLookupPart(tmp, g_mtJob.carType0, a, b, c, g_mtJob.feSlot)) return false;
             if ((tmp[0] & 0xFFu) == 0 || (tmp[2] & 0xFFFFu) != g_mtJob.targetIdx) return false;
@@ -1787,14 +1900,20 @@ static void ExecuteMainThreadJob() {
             if (g_ws.carPartClassPtr != 0 && SafeReadU32(tmp[1] + 0x14u) != g_ws.carPartClassPtr) return false;
 
             if (IsValidPtr(g_mtJob.targetW1)) {
-                if (requireExactW1) {
+                if (passMode == 0) {
                     if (tmp[1] != g_mtJob.targetW1) return false;
                 } else {
-                    // Никогда не принимаем чужую категорию детали — иначе игра вылетит при рендере/BuildCarSpec!
-                    if (targetCat >= 0 && ClassifyPartCategory(tmp[1]) != targetCat) return false;
+                    int cCat = ClassifyPartCategory(tmp[1]);
+                    bool catOk = (targetCat < 0) || (cCat == targetCat) ||
+                                 ((targetCat == 7 || targetCat == 11) && (cCat == 7 || cCat == 11));
+                    if (!catOk) return false;
                     uint32_t dArr = 0, cnt = 0;
                     GetPartPhysicsArrayInfo(tmp[1], dArr, cnt);
                     if (cnt > 0 && g_mtJob.targetIdx >= cnt) return false;
+                    if (passMode == 1 && g_mtJob.targetPhysKey != 0 && IsValidPtr(dArr) && g_mtJob.targetIdx < cnt) {
+                        uint32_t pKey = SafeReadU32(dArr + 8u + g_mtJob.targetIdx * 12u + 4u);
+                        if (pKey != g_mtJob.targetPhysKey) return false;
+                    }
                 }
             }
 
@@ -1806,22 +1925,36 @@ static void ExecuteMainThreadJob() {
 
         uint32_t curA = (g_mtJob.curPacked != 0xFFFFu) ? ((g_mtJob.curPacked >> 8) & 0xFFu) : 0u;
         uint32_t curB = (g_mtJob.curPacked != 0xFFFFu) ? ((g_mtJob.curPacked >> 4) & 0xFu)  : 0u;
-        uint32_t idx  = g_mtJob.targetIdx & 0xFu;
+        uint32_t idxLo = g_mtJob.targetIdx & 0xFu;
+        uint32_t idxHi = (g_mtJob.targetIdx >> 4) & 0xFu;
+        int maxPass = (g_mtJob.targetPhysKey != 0) ? 3 : 2;
 
-        for (int pass = 0; pass < 2; ++pass) {
-            bool exactW1 = (pass == 0);
+        for (int pass = 0; pass < maxPass; ++pass) {
+            int pm = (maxPass == 3) ? pass : (pass == 0 ? 0 : 2);
             if (g_mtJob.curPacked != 0xFFFFu) {
-                if (tryABC(curA, curB, idx, exactW1)) return;
-                if (curB != 0 && tryABC(curA, 0, idx, exactW1)) return;
-                for (uint32_t b = 0; b < 16; ++b) if (tryABC(curA, b, idx, exactW1)) return;
-                for (uint32_t c = 0; c < 16; ++c) if (tryABC(curA, idx, c, exactW1)) return;
+                if (tryABC(curA, curB, idxLo, pm)) return;
+                if (idxHi != curB && tryABC(curA, idxHi, idxLo, pm)) return;
+                if (curB != 0 && tryABC(curA, 0, idxLo, pm)) return;
+                for (uint32_t b = 0; b < 16; ++b) if (tryABC(curA, b, idxLo, pm)) return;
+                for (uint32_t c = 0; c < 16; ++c) if (tryABC(curA, idxLo, c, pm)) return;
+                if (g_mtJob.targetIdx >= 16u) {
+                    for (uint32_t b = 0; b < 16; ++b) {
+                        for (uint32_t c = 0; c < 16; ++c) if (tryABC(curA, b, c, pm)) return;
+                    }
+                }
             }
             for (uint32_t a = 0; a < 256; ++a) {
-                if (tryABC(a, 0, idx, exactW1)) return;
+                if (tryABC(a, idxHi, idxLo, pm)) return;
             }
-            for (uint32_t b = 1; b <= 3; ++b) {
+            if (idxHi != 0) {
                 for (uint32_t a = 0; a < 256; ++a) {
-                    if (tryABC(a, b, idx, exactW1)) return;
+                    if (tryABC(a, 0, idxLo, pm)) return;
+                }
+            }
+            for (uint32_t b = 1; b <= 7; ++b) {
+                if (b == idxHi) continue;
+                for (uint32_t a = 0; a < 256; ++a) {
+                    if (tryABC(a, b, idxLo, pm)) return;
                 }
             }
         }
@@ -2013,6 +2146,19 @@ static void ExecuteMainThreadJob() {
             }
             if (g_mtJob.outWrittenCount > 0 && g_mtJob.doDynoRecalc) {
                 g_mtJob.outDynoOk = runDynoRecalcNow(g_mtJob.bpAddr, g_mtJob.pvehArg, g_mtJob.mode);
+            }
+        }
+        return;
+    }
+
+    if (g_mtJob.type == MainThreadJob::JOB_BUILD_CAREER_BP_AND_RECALC) {
+        g_mtJob.outBuildOk = false;
+        g_mtJob.outDynoOk  = false;
+        if (SafeCallBuildBlueprint(g_mtJob.buildCareerEntry, g_mtJob.buildBpSlot, g_synthBpBuf)) {
+            g_mtJob.outBuildOk = true;
+            uint32_t synthAddr = reinterpret_cast<uint32_t>(g_synthBpBuf);
+            if (g_mtJob.doDynoRecalc && g_mtJob.pvehArg != 0) {
+                g_mtJob.outDynoOk = runDynoRecalcNow(synthAddr, g_mtJob.pvehArg, g_mtJob.mode);
             }
         }
         return;
@@ -2502,6 +2648,75 @@ static void HandleCommand(
         std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg), "Выбран BP %d/%d (0x%08X)", nextI + 1, (int)cands.size(), g_ws.pinnedBpAddr);
         return;
     }
+    if (cmdType == CMD_SELECT_GARAGE_CAR) {
+        if (p2 == 1u) {
+            g_ws.manualGarageLock = false;
+            g_ws.selectedGarageIdx = -1;
+            g_ws.pinnedBpAddr = 0;
+            g_ws.lastCatalogKeyHash = 0;
+            g_ws.lastUpgKeyHash = 0;
+            g_ws.lastFastPubHash = 0;
+            g_shm->cmdResultOk = 1;
+            std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg), "Автовыбор машины из игры включён");
+            return;
+        }
+        if (g_ws.garageCarCount == 0) {
+            std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg), "Список машин карьеры пуст");
+            return;
+        }
+        uint32_t gIdx = p1 % g_ws.garageCarCount;
+        const ShmGarageCarItem& car = g_ws.garageCars[gIdx];
+        if (!IsValidPtr(car.careerEntry) || !IsLiveCustRec(car.custRec, 0)) {
+            std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg), "Выбранная машина #%u недоступна в памяти", gIdx + 1);
+            return;
+        }
+        g_ws.manualGarageLock  = true;
+        g_ws.selectedGarageIdx = static_cast<int32_t>(gIdx);
+        g_ws.activeCareerEntry = car.careerEntry;
+        g_ws.activeBpSlot      = car.bpSlot;
+        g_ws.activeCustRecAddr = car.custRec;
+        g_ws.activeMode        = (car.carMode <= 3u) ? car.carMode : 0u;
+        if (car.canonHash[0] != '\0') {
+            g_ws.activeBaseHash  = car.canonHash;
+            g_ws.activeCanonHash = car.canonHash;
+            g_ws.activeVarHash   = car.canonHash;
+        }
+        g_ws.pinnedBpAddr = 0;
+        g_ws.curBounds.clear(); g_ws.hasLiveBounds = false; g_ws.curPartsSig.clear();
+
+        g_mtJob = MainThreadJob{};
+        g_mtJob.type             = MainThreadJob::JOB_BUILD_CAREER_BP_AND_RECALC;
+        g_mtJob.buildCareerEntry = car.careerEntry;
+        g_mtJob.buildBpSlot      = car.bpSlot;
+        g_mtJob.pvehArg          = car.pvehArg;
+        g_mtJob.mode             = g_ws.activeMode;
+        g_mtJob.doDynoRecalc     = (car.pvehArg != 0);
+        bool buildOk = false, dynoOk = false;
+        if (RunMainThreadJob(800u)) {
+            buildOk = g_mtJob.outBuildOk;
+            dynoOk  = g_mtJob.outDynoOk;
+        }
+        if (buildOk) {
+            uint32_t synthAddr = reinterpret_cast<uint32_t>(g_synthBpBuf);
+            g_ws.synthBpCustRec = car.custRec;
+            g_ws.activeBpAddr   = synthAddr;
+            RecordBpCustRecLink(car.custRec, synthAddr);
+            if (g_ws.activeCanonHash.empty()) {
+                uint32_t ct = GetBpCarTypeId(synthAddr);
+                std::string ih = IdentifyBpCarModel(synthAddr, ct);
+                if (!ih.empty()) { g_ws.activeBaseHash = ih; g_ws.activeCanonHash = ih; g_ws.activeVarHash = ih; }
+            }
+        }
+        g_ws.lastCatalogKeyHash = 0;
+        g_ws.lastUpgKeyHash     = 0;
+        g_ws.lastFastPubHash    = 0;
+        g_ws.lastActiveActivityTick = GetTickCount();
+        g_shm->cmdResultOk = buildOk ? 1u : 0u;
+        std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg),
+                      buildOk ? "Выбрано авто %u/%u (BP собран%s)" : "Не удалось собрать Blueprint для авто %u/%u",
+                      gIdx + 1, g_ws.garageCarCount, dynoOk ? " | Дино OK" : "");
+        return;
+    }
     auto commitSliderBatch = [&](const std::vector<std::pair<int, float>>& ops, bool wantDynoRecalc) -> int {
         if (ops.empty()) return 0;
 
@@ -2775,16 +2990,23 @@ static void HandleCommand(
             }
         }
 
+        // Берём именно ту коллекцию w1 и physKey, которые сейчас отображаются в каталоге для этого слота!
+        uint32_t catW1 = g_shm->inspectSlots[p1].meta.w1;
+        uint32_t desiredW1 = IsValidPtr(catW1) ? catW1 : vltSlotPtr;
+        uint32_t desiredPhysKey = (idx < MAX_PART_ITEMS && g_shm->inspectSlots[p1].items[idx].hasPhys)
+                                  ? g_shm->inspectSlots[p1].items[idx].physKey : 0u;
+
         // 2. Ищем точный 16-битный код (a<<8 | b<<4 | c) через родную 0077F2E0 на ГЛАВНОМ потоке игры!
-        auto findPacked16Safe = [&](uint32_t targetFeSlot, uint32_t targetW1, uint32_t targetIdx, uint16_t curPacked, uint16_t& outPacked, uint32_t outDbPart[4]) -> bool {
+        auto findPacked16Safe = [&](uint32_t targetFeSlot, uint32_t targetW1, uint32_t targetIdx, uint32_t targetPhysKey, uint16_t curPacked, uint16_t& outPacked, uint32_t outDbPart[4]) -> bool {
             g_mtJob = MainThreadJob{};
-            g_mtJob.type      = MainThreadJob::JOB_FIND_PACKED16;
-            g_mtJob.carType0  = bpCarType0;
-            g_mtJob.feSlot    = targetFeSlot;
-            g_mtJob.targetW1  = targetW1;
-            g_mtJob.targetIdx = targetIdx;
-            g_mtJob.curPacked = curPacked;
-            if (RunMainThreadJob(500u) && g_mtJob.found) {
+            g_mtJob.type          = MainThreadJob::JOB_FIND_PACKED16;
+            g_mtJob.carType0      = bpCarType0;
+            g_mtJob.feSlot        = targetFeSlot;
+            g_mtJob.targetW1      = targetW1;
+            g_mtJob.targetIdx     = targetIdx;
+            g_mtJob.targetPhysKey = targetPhysKey;
+            g_mtJob.curPacked     = curPacked;
+            if (RunMainThreadJob(700u) && g_mtJob.found) {
                 outPacked = g_mtJob.outPacked;
                 std::memcpy(outDbPart, g_mtJob.outDbPart, 16);
                 return true;
@@ -2793,27 +3015,37 @@ static void HandleCommand(
         };
 
         uint16_t seedCurP = 0xFFFFu;
-        if (!targetCrs.empty()) SafeRead(targetCrs[0] + 0x34u + feSlot * 2u, &seedCurP, 2);
+        if (IsValidPtr(g_ws.activeCustRecAddr) && IsLiveCustRec(g_ws.activeCustRecAddr, 0)) {
+            SafeRead(g_ws.activeCustRecAddr + 0x34u + feSlot * 2u, &seedCurP, 2);
+        } else if (!targetCrs.empty()) {
+            SafeRead(targetCrs[0] + 0x34u + feSlot * 2u, &seedCurP, 2);
+        }
 
         uint16_t newMainP16 = 0xFFFFu;
         uint32_t verifiedDbPart[4] = {};
-        bool haveVerifiedPart = findPacked16Safe(feSlot, vltSlotPtr, idx, seedCurP, newMainP16, verifiedDbPart);
+        bool haveVerifiedPart = findPacked16Safe(feSlot, desiredW1, idx, desiredPhysKey, seedCurP, newMainP16, verifiedDbPart);
+        if (!haveVerifiedPart && IsValidPtr(vltSlotPtr) && vltSlotPtr != desiredW1) {
+            haveVerifiedPart = findPacked16Safe(feSlot, vltSlotPtr, idx, desiredPhysKey, seedCurP, newMainP16, verifiedDbPart);
+        }
 
         uint16_t newRearP16 = 0xFFFFu;
         uint32_t verifiedRearPart[4] = {};
         bool haveVerifiedRear = false;
         if (feSlot == 10u && rearBrakeFeSlot != 0) {
             uint16_t seedRearP = 0xFFFFu;
-            if (!targetCrs.empty()) SafeRead(targetCrs[0] + 0x34u + rearBrakeFeSlot * 2u, &seedRearP, 2);
-            haveVerifiedRear = findPacked16Safe(rearBrakeFeSlot, vltRearBrakePtr, idx, seedRearP, newRearP16, verifiedRearPart);
+            if (IsValidPtr(g_ws.activeCustRecAddr) && IsLiveCustRec(g_ws.activeCustRecAddr, 0)) {
+                SafeRead(g_ws.activeCustRecAddr + 0x34u + rearBrakeFeSlot * 2u, &seedRearP, 2);
+            } else if (!targetCrs.empty()) {
+                SafeRead(targetCrs[0] + 0x34u + rearBrakeFeSlot * 2u, &seedRearP, 2);
+            }
+            haveVerifiedRear = findPacked16Safe(rearBrakeFeSlot, vltRearBrakePtr, idx, 0u, seedRearP, newRearP16, verifiedRearPart);
         }
 
-        // Для 3D-деталей (Кузов/Капот/Спойлер) требуем строгого подтверждения из БД игры 0077F2E0,
-        // иначе возможен вылет при пересборке 3D-модели!
-        bool isVisualSlot = (slotNum == 7u || slotNum == 78u || slotNum == 90u);
-        if (isVisualSlot && !haveVerifiedPart) {
+        // Требуем строгого подтверждения детали из БД игры 0077F2E0 для всех слотов,
+        // чтобы никогда не записывать неподтверждённый w2 и не откатываться обратно!
+        if (!haveVerifiedPart) {
             std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg),
-                          "Безопасная блокировка [%s]: деталь w2=%u не подтверждена БД игры (вылет предотвращён)",
+                          "Деталь [%s] #%u не найдена в БД игры (0077F2E0) — установка отменена",
                           INSPECT_SLOT_DEFS[p1].nameUtf8, idx);
             return;
         }
@@ -2824,7 +3056,7 @@ static void HandleCommand(
         g_mtJob.partFeSlot           = feSlot;
         g_mtJob.partSlotNum          = slotNum;
         g_mtJob.partIdx              = idx;
-        g_mtJob.partVltSlotPtr       = vltSlotPtr;
+        g_mtJob.partVltSlotPtr       = desiredW1;
         g_mtJob.partHaveVerified     = haveVerifiedPart;
         g_mtJob.partNewP16           = newMainP16;
         std::memcpy(g_mtJob.partVerifiedDb, verifiedDbPart, 16);
@@ -2890,36 +3122,107 @@ static void HandleCommand(
         g_ws.lastUpgKeyHash = 0;
         g_ws.lastFastPubHash = 0;
         g_ws.lastActiveActivityTick = GetTickCount();
-        g_shm->cmdResultOk = 1;
+        bool anyOk = (applied > 0 || custApplied > 0);
+        g_shm->cmdResultOk = anyOk ? 1u : 0u;
         std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg),
-                      "Установлено [%s]: w2=%u%s (BP:%d | Карьера:%d%s)",
+                      anyOk ? "Установлено [%s]: #%u%s (BP:%d | Карьера:%d%s)"
+                            : "Ошибка установки [%s]: #%u%s (BP:%d | Карьера:%d%s)",
                       INSPECT_SLOT_DEFS[p1].nameUtf8, idx, rearSynced ? " + зад." : "",
                       applied, custApplied, dynoOk ? " | Дино OK" : "");
     }
 }
 
-// Прямое чтение pvehArg для всех карьерных машин из UserProfile + 0x240 (FECarRecord, шаг 0x18)
+// Прямое чтение pvehArg и ПОЛНОГО списка карьерных машин игрока из UserProfile ([0x00AB0EAC])
 static void SyncPvehArgsFromUserProfile(uint32_t& ioLastTick) {
     uint32_t now = GetTickCount();
-    if (ioLastTick != 0 && (now - ioLastTick) < 1000u) return;
+    if (ioLastTick != 0 && (now - ioLastTick) < 800u) return;
     ioLastTick = now;
 
     uint32_t userProfile = SafeReadU32(g_nfsBase + 0x6B0EACu);
-    if (!IsValidPtr(userProfile)) return;
+    if (!IsValidPtr(userProfile)) {
+        g_ws.garageCarCount = 0;
+        return;
+    }
 
+    // 1. Собираем pvehArg по careerIdx (0..80) из FEPlayerCarDB (UserProfile + 0x240, шаг 0x18)
+    uint32_t pvehByCareerIdx[81] = {};
     for (uint32_t i = 0; i < 240u; ++i) {
         uint32_t rec = userProfile + 0x240u + i * 0x18u;
         uint8_t cIdx = 0xFFu;
         if (!SafeRead(rec + 0x14u, &cIdx, 1) || cIdx > 80u) continue;
         uint32_t pvehArg = SafeReadU32(rec + 0x04u);
+        if (pvehArg == 0) pvehArg = SafeReadU32(rec + 0x08u);
         if (pvehArg == 0) continue;
+        if (pvehByCareerIdx[cIdx] == 0) pvehByCareerIdx[cIdx] = pvehArg;
         uint32_t entry = userProfile + 0x28B0u + static_cast<uint32_t>(cIdx) * 0x1870u;
         uint32_t h = SafeReadU32(entry);
-        if ((h & 0xFFFF0000u) != 0x3FFF0000u) continue;
+        if ((h & 0xFFFF0000u) != 0x3FFF0000u || h == 0x3FFF3FFFu) continue;
         uint32_t ct = SafeReadU32(entry + 0x17FCu);
-        if (ct != 0 && g_ws.pvehArgByCtHash.find(ct) == g_ws.pvehArgByCtHash.end()) {
-            g_ws.pvehArgByCtHash[ct] = pvehArg;
+        if (ct != 0) g_ws.pvehArgByCtHash[ct] = pvehArg;
+    }
+
+    // 2. Перечисляем все активные карьерные авто (FECarCareerEntry[0..80]) и их активные чертежи (bpSlot 0..2)
+    uint32_t outCount = 0;
+    for (uint32_t cIdx = 0; cIdx <= 80u && outCount < static_cast<uint32_t>(MAX_GARAGE_CARS); ++cIdx) {
+        uint32_t entry = userProfile + 0x28B0u + cIdx * 0x1870u;
+        uint32_t h = SafeReadU32(entry);
+        if ((h & 0xFFFF0000u) != 0x3FFF0000u || h == 0x3FFF3FFFu) continue;
+        uint32_t ct = SafeReadU32(entry + 0x17FCu);
+        if (ct == 0) continue;
+
+        uint32_t pveh = pvehByCareerIdx[cIdx];
+        if (pveh == 0) {
+            auto itP = g_ws.pvehArgByCtHash.find(ct);
+            if (itP != g_ws.pvehArgByCtHash.end()) pveh = itP->second;
         }
+
+        std::string cHash;
+        auto itKnown = g_ws.knownHashByType.find(ct);
+        if (itKnown != g_ws.knownHashByType.end()) {
+            cHash = itKnown->second;
+        } else if (pveh != 0) {
+            for (const auto& kv : g_ws.vltCars) {
+                if (kv.second.pvKeyU32 == pveh || kv.second.carKeyU32 == pveh) {
+                    cHash = kv.first;
+                    break;
+                }
+            }
+        }
+
+        for (uint32_t bpSlot = 0; bpSlot < 3u && outCount < static_cast<uint32_t>(MAX_GARAGE_CARS); ++bpSlot) {
+            uint32_t cr = entry + 4u + bpSlot * 0x7B4u;
+            if (SafeReadU32(cr + 0x7B0u) != ct) continue;
+            uint32_t mode = SafeReadU32(cr + 0x228u);
+            if (mode > 3u) continue;
+            if (bpSlot > 0u) {
+                // Пропускаем пустые неиспользуемые слоты чертежей (bpSlot 1..2)
+                bool anyPart = false;
+                for (int s = 0; s < 7; ++s) {
+                    uint16_t p16 = 0xFFFFu;
+                    if (SafeRead(cr + 0x34u + INSPECT_SLOT_DEFS[s].feSlot * 2u, &p16, 2) && p16 != 0xFFFFu) {
+                        anyPart = true;
+                        break;
+                    }
+                }
+                if (!anyPart) continue;
+            }
+
+            ShmGarageCarItem& item = g_ws.garageCars[outCount++];
+            item.careerEntry = entry;
+            item.carHandle   = h;
+            item.bpSlot      = bpSlot;
+            item.custRec     = cr;
+            item.ctHash      = ct;
+            item.pvehArg     = pveh;
+            item.carMode     = mode;
+            std::memset(item.canonHash, 0, sizeof(item.canonHash));
+            if (!cHash.empty()) std::strncpy(item.canonHash, cHash.c_str(), sizeof(item.canonHash) - 1);
+        }
+    }
+    g_ws.garageCarCount = outCount;
+    if (g_ws.selectedGarageIdx >= static_cast<int32_t>(outCount)) {
+        g_ws.selectedGarageIdx = (outCount > 0) ? 0 : -1;
+        if (outCount == 0) g_ws.manualGarageLock = false;
     }
 }
 
@@ -2968,6 +3271,13 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
                             IsValidPtr(careerCtx.custRec) &&
                             IsLiveCustRec(careerCtx.custRec, 0);
         if (hasCareerCtx) {
+            if (careerSeq != g_ws.lastCareerSeqSeen) {
+                g_ws.lastCareerSeqSeen = careerSeq;
+                // Если игрок сам переключил машину/гонку в игре (Гараж или Хаб), снимаем ручную блокировку
+                if (g_ws.manualGarageLock) {
+                    g_ws.manualGarageLock = false;
+                }
+            }
             if (IsValidBlueprint(careerCtx.bpPtr)) {
                 if (g_ws.vltReady) RegisterBp(careerCtx.bpPtr, 0, g_bpRingSeq + 1, true);
                 RegisterCustRec(careerCtx.custRec, careerCtx.bpPtr, careerSeq);
@@ -3046,10 +3356,10 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             auto itPv = g_ws.pvHashToCarHash.find(canonHash);
             if (itPv != g_ws.pvHashToCarHash.end()) canonHash = itPv->second;
         }
-        bool careerInstanceChanged = hasCareerCtx &&
+        bool careerInstanceChanged = !g_ws.manualGarageLock && hasCareerCtx &&
             (careerCtx.careerEntry != g_ws.activeCareerEntry || careerCtx.bpSlot != g_ws.activeBpSlot);
-        bool carOrModeChanged = careerInstanceChanged ||
-            (!canonHash.empty() && (canonHash != g_ws.activeCanonHash || localSnap.carMode != g_ws.activeMode));
+        bool carOrModeChanged = !g_ws.manualGarageLock && (careerInstanceChanged ||
+            (!canonHash.empty() && (canonHash != g_ws.activeCanonHash || localSnap.carMode != g_ws.activeMode)));
         if (carOrModeChanged) {
             if (hasCareerCtx) {
                 g_ws.activeCareerEntry = careerCtx.careerEntry;
@@ -3121,9 +3431,24 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         std::string bpSourceLabel;
         uint32_t activeBp = 0;
 
+        // 0. Если пользователь вручную выбрал машину из списка карьеры (напр., в Race Day Хабе) —
+        //    используем её синтезированный Blueprint (g_synthBpBuf) и постоянный FECustomizationRecord!
+        if (g_ws.manualGarageLock && g_ws.selectedGarageIdx >= 0 &&
+            g_ws.selectedGarageIdx < static_cast<int32_t>(g_ws.garageCarCount)) {
+            const ShmGarageCarItem& selCar = g_ws.garageCars[g_ws.selectedGarageIdx];
+            uint32_t synthAddr = reinterpret_cast<uint32_t>(g_synthBpBuf);
+            if (g_ws.synthBpCustRec == selCar.custRec && IsValidBlueprint(synthAddr)) {
+                activeBp = synthAddr;
+                g_ws.activeCustRecAddr = selCar.custRec;
+                candCount = 1;
+                candIdx = 0;
+                bpSourceLabel = "HubGarage";
+            }
+        }
+
         // 1. В экране Тюнинга приоритет — встроенный рабочий Blueprint (TuningScreen + 0xE0),
         //    чтобы ползунки всегда читались и писались без задержек и рассинхрона.
-        if (inTuningUi && g_ws.pinnedBpAddr == 0 && IsValidPtr(g_tuningScreenPtr)) {
+        if (activeBp == 0 && inTuningUi && g_ws.pinnedBpAddr == 0 && IsValidPtr(g_tuningScreenPtr)) {
             uint32_t tsBp = g_tuningScreenPtr + 0xE0u;
             if (IsValidBlueprint(tsBp)) {
                 activeBp = tsBp;
@@ -3225,13 +3550,18 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
                     liveMapVals, candCount, candIdx, bpSourceLabel
                 );
                 g_ws.activeBpAddr = activeBp;
+            } else if (g_shm->cmdType == CMD_SELECT_GARAGE_CAR) {
+                activeBp = g_ws.activeBpAddr;
             }
         }
 
         float bpSliders[NUM_SLIDERS] = {}; int bpSliderNz = 0;
         bool hasBpSliders = (activeBp != 0) && ReadSlidersFromBp(activeBp, bpSliders, bpSliderNz);
+        uint32_t activeCrForSliders = g_ws.manualGarageLock ? g_ws.activeCustRecAddr
+                                      : (hasCareerCtx ? careerCtx.custRec : g_ws.activeCustRecAddr);
         float crSliders[NUM_SLIDERS] = {}; int crSliderNz = 0;
-        bool hasCrSliders = hasCareerCtx && ReadSlidersFromCustRec(careerCtx.custRec, crSliders, crSliderNz);
+        bool hasCrSliders = IsValidPtr(activeCrForSliders) && IsLiveCustRec(activeCrForSliders, 0) &&
+                            ReadSlidersFromCustRec(activeCrForSliders, crSliders, crSliderNz);
         // Вне экрана Тюнинга постоянная запись FECustomizationRecord + 0x730 — самый надёжный источник:
         // она никогда не обнуляется при пересоздании Blueprint!
         if (hasCrSliders && (!hasBpSliders || (bpSliderNz == 0 && crSliderNz > 0))) {
@@ -3253,12 +3583,27 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
 
         uint64_t upgHash = 1469598103934665603ULL ^ activeBp;
         for (int i = 0; i < NUM_INSPECT_SLOTS; ++i) {
-            uint32_t w1 = 0, w2 = 0, idx = 0;
+            uint32_t w0 = 0, w1 = 0, w2 = 0, idx = 0;
             if (activeBp != 0) {
-                uint32_t off = 0x68u + INSPECT_SLOT_DEFS[i].slot * 0x10u;
-                w1 = SafeReadU32(activeBp + off + 0x04);
-                w2 = SafeReadU32(activeBp + off + 0x08);
-                idx = w2 & 0xFFFFu;
+                uint32_t off = 0x58u + INSPECT_SLOT_DEFS[i].feSlot * 0x10u;
+                w0 = SafeReadU32(activeBp + off + 0x00u);
+                if ((w0 & 0xFFu) != 0) {
+                    uint32_t rawW1 = SafeReadU32(activeBp + off + 0x04u);
+                    uint32_t rawW2 = SafeReadU32(activeBp + off + 0x08u);
+                    if (IsValidPtr(rawW1)) {
+                        int cCat = ClassifyPartCategory(rawW1);
+                        bool catMatch = (cCat == i) || (i == 7 && cCat == 11) || (i == 4 && cCat == 10);
+                        if (catMatch) {
+                            w1 = rawW1;
+                            w2 = rawW2;
+                            idx = rawW2 & 0xFFFFu;
+                            uint32_t dArr = 0, mCnt = 0;
+                            if (GetPartPhysicsArrayInfo(w1, dArr, mCnt) && mCnt > 0 && idx >= mCnt) {
+                                idx = 0;
+                            }
+                        }
+                    }
+                }
             }
             inspW1[i] = w1; inspW2[i] = w2; inspIdx[i] = idx;
             if (i < NUM_UPGRADE_PARTS) {
@@ -3395,6 +3740,8 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         mixU32(activeBp); mixU32(bestCr); mixU32(matchCrCnt); mixU32(candCount); mixU32(candIdx); mixU32(g_ws.pinnedBpAddr);
         mixU32(sliderSource); mixU32(g_ws.hasLiveBounds ? 1u : 0u); mixU32(inTuningUi ? 1u : 0u);
         mixU32((uint32_t)g_ws.bpPool.size()); mixU32(asBase);
+        mixU32(g_ws.garageCarCount); mixU32((uint32_t)g_ws.selectedGarageIdx);
+        mixU32(g_ws.manualGarageLock ? 1u : 0u); mixU32(g_ws.activeMode);
         for (int i = 0; i < NUM_SLIDERS; ++i) {
             uint32_t vb = 0, nb = 0, xb = 0;
             std::memcpy(&vb, &outSliders[i].value, 4);
@@ -3424,15 +3771,17 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             effCtxMode = CTX_SHOP; // Стайлинг / Магазин деталей игрока (есть живой BP или CareerRecord)
         }
         g_shm->ctxMode = effCtxMode; g_shm->raceDayActive = g_raceDayActive;
-        g_shm->carMode = haveSnap ? localSnap.carMode : 0u;
+        g_shm->carMode = g_ws.manualGarageLock ? g_ws.activeMode : (haveSnap ? localSnap.carMode : g_ws.activeMode);
         if (haveSnap) {
             std::memcpy(g_shm->curVals, localSnap.cur, sizeof(g_shm->curVals));
             std::memcpy(g_shm->chainKeys, localSnap.chainKeys, sizeof(g_shm->chainKeys));
             std::memcpy(g_shm->chainSrcs, localSnap.chainSrcs, sizeof(g_shm->chainSrcs));
             g_shm->pvehCollPtr = localSnap.pvehCollPtr; g_shm->carPtr = localSnap.carPtr; g_shm->ratingPtr = localSnap.ratingPtr;
         }
-        std::strncpy(g_shm->baseHash, baseHash.c_str(), sizeof(g_shm->baseHash) - 1); g_shm->baseHash[sizeof(g_shm->baseHash) - 1] = '\0';
-        std::strncpy(g_shm->varHash, varHash.c_str(), sizeof(g_shm->varHash) - 1); g_shm->varHash[sizeof(g_shm->varHash) - 1] = '\0';
+        const std::string& pubBaseH = (g_ws.manualGarageLock && !g_ws.activeBaseHash.empty()) ? g_ws.activeBaseHash : baseHash;
+        const std::string& pubVarH  = (g_ws.manualGarageLock && !g_ws.activeVarHash.empty())  ? g_ws.activeVarHash  : varHash;
+        std::strncpy(g_shm->baseHash, pubBaseH.c_str(), sizeof(g_shm->baseHash) - 1); g_shm->baseHash[sizeof(g_shm->baseHash) - 1] = '\0';
+        std::strncpy(g_shm->varHash, pubVarH.c_str(), sizeof(g_shm->varHash) - 1); g_shm->varHash[sizeof(g_shm->varHash) - 1] = '\0';
         std::strncpy(g_shm->chainStr, chainStr.c_str(), sizeof(g_shm->chainStr) - 1); g_shm->chainStr[sizeof(g_shm->chainStr) - 1] = '\0';
 
         g_shm->activeBpAddr = activeBp; g_shm->activeBpCarType = (activeBp != 0) ? GetBpCarTypeId(activeBp) : 0u;
@@ -3476,6 +3825,31 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         }
         for (int i = 0; i < NUM_INSPECT_SLOTS; ++i) {
             g_shm->inspectW1[i] = inspW1[i]; g_shm->inspectW2[i] = inspW2[i]; g_shm->inspectIdx[i] = inspIdx[i];
+        }
+        if (!g_ws.manualGarageLock) {
+            int32_t autoIdx = -1;
+            uint32_t matchCr = hasCareerCtx ? careerCtx.custRec : g_ws.activeCustRecAddr;
+            if (IsValidPtr(matchCr)) {
+                for (uint32_t g = 0; g < g_ws.garageCarCount; ++g) {
+                    if (g_ws.garageCars[g].custRec == matchCr) { autoIdx = static_cast<int32_t>(g); break; }
+                }
+            }
+            if (autoIdx < 0 && !g_ws.activeCanonHash.empty()) {
+                for (uint32_t g = 0; g < g_ws.garageCarCount; ++g) {
+                    if (std::strcmp(g_ws.garageCars[g].canonHash, g_ws.activeCanonHash.c_str()) == 0 &&
+                        g_ws.garageCars[g].carMode == g_ws.activeMode) {
+                        autoIdx = static_cast<int32_t>(g);
+                        break;
+                    }
+                }
+            }
+            g_ws.selectedGarageIdx = autoIdx;
+        }
+        g_shm->garageCarCount    = g_ws.garageCarCount;
+        g_shm->selectedGarageIdx = g_ws.selectedGarageIdx;
+        g_shm->manualGarageLock  = g_ws.manualGarageLock ? 1u : 0u;
+        if (g_ws.garageCarCount > 0) {
+            std::memcpy(g_shm->garageCars, g_ws.garageCars, g_ws.garageCarCount * sizeof(ShmGarageCarItem));
         }
         std::atomic_thread_fence(std::memory_order_release);
         g_shm->fastSeq = g_shm->fastSeq + 1;

@@ -116,6 +116,9 @@ enum BtnId {
     BTN_T2_MODE_INSTALL,
     BTN_INST_LIST_UP,
     BTN_INST_LIST_DN,
+    BTN_GARAGE_PREV,
+    BTN_GARAGE_NEXT,
+    BTN_GARAGE_AUTO,
 };
 
 struct ModeMeta {
@@ -265,6 +268,47 @@ struct AppState {
         if (memDC)  { DeleteDC(memDC); memDC = nullptr; }
     }
 
+    static bool IsGenericBrandText(const std::string& s) {
+        if (s.empty() || s == "—" || s == "-") return true;
+        if (s.rfind("Конф.", 0) == 0 || s.rfind("Конф ", 0) == 0) return true;
+        if (ProStreetMeta::isRawHex8(s)) return true;
+        return false;
+    }
+
+    void enrichPartDisplayFromDb(const ProfileSlotData* dbSlot, int k,
+                                 std::string& ioStage, std::string& ioBrand,
+                                 std::string& ioBrandHash, bool& ioRawBrand,
+                                 std::string* ioPhys = nullptr) const {
+        if (!dbSlot) return;
+        auto iti = dbSlot->items.find(k);
+        if (iti == dbSlot->items.end()) return;
+        const ProfilePartItem& di = iti->second;
+
+        if ((ioStage.empty() || ioStage == "—") && !di.stage.empty()) {
+            ioStage = di.stage;
+        }
+        if (ioBrandHash.empty() && !di.brandHash.empty()) {
+            ioBrandHash = di.brandHash;
+        }
+        if (IsGenericBrandText(ioBrand)) {
+            std::string cand = di.brand;
+            if (IsGenericBrandText(cand) && !di.brandHash.empty()) {
+                auto itB = dbs.profBrandNames.find(di.brandHash);
+                if (itB != dbs.profBrandNames.end() && !itB->second.empty()) cand = itB->second;
+            }
+            if (!cand.empty() && !IsGenericBrandText(cand)) {
+                ioBrand = cand;
+                ioRawBrand = false;
+            } else if (!di.brand.empty() && (ioBrand.empty() || ioBrand == "—" || ioBrand.rfind("Конф.", 0) == 0)) {
+                ioBrand = di.brand;
+                ioRawBrand = ProStreetMeta::isRawHex8(ioBrand);
+            }
+        }
+        if (ioPhys && (*ioPhys == "—" || ioPhys->empty()) && !di.phys.empty()) {
+            *ioPhys = di.phys;
+        }
+    }
+
     void rebuildDetailRows() {
         std::string baseH = shmCopy.baseHash;
         std::string canonH = ProStreetMeta::canonicalCarHash(baseH);
@@ -325,6 +369,14 @@ struct AppState {
                 rv.fullLabel  = dec.fullLabel;
                 rv.brandHash  = dec.brandHash;
                 rv.isRawBrand = dec.isRawBrand;
+
+                if (dbCar) {
+                    auto its = dbCar->slots.find(rv.key);
+                    if (its != dbCar->slots.end()) {
+                        enrichPartDisplayFromDb(&its->second, (int)vIdx, rv.stageName, rv.brandName, rv.brandHash, rv.isRawBrand);
+                        rv.fullLabel = rv.stageName + " — " + rv.brandName;
+                    }
+                }
 
                 if (rv.hasPhys) {
                     dbs.findMatches(baseH, rv.key, rv.physHex, rv.stageName, rv.brandHash, rv.samePhys, rv.diffPhys);
@@ -642,9 +694,26 @@ static void PaintTopPanel(HDC hdc) {
         else                                         carDisp = "Неизвестная модель [" + baseH + "]";
     }
 
-    // Row 1: Car name (left) + clean connection pill (right)
+    // Row 1: Car name (left) + compact Garage/Hub car switcher + clean connection pill (right)
     DrawTextUtf8(hdc, 18, 13, "Автомобиль:", g_app.fnt8, Col::DIM);
-    DrawClippedUtf8(hdc, 96, 12, WIN_W - 220, 29, carDisp, g_app.fnt9B, hasCar ? Col::NUM : Col::TEXT);
+    bool hasGarage = conn && (g_app.shmCopy.garageCarCount > 0);
+    int nameRightX = hasGarage ? (WIN_W - 356) : (WIN_W - 220);
+    DrawClippedUtf8(hdc, 96, 12, nameRightX, 29, carDisp, g_app.fnt9B, hasCar ? Col::NUM : Col::TEXT);
+
+    if (hasGarage) {
+        int gx = WIN_W - 350;
+        bool isLocked = (g_app.shmCopy.manualGarageLock != 0);
+        int curG = g_app.shmCopy.selectedGarageIdx;
+        char gLbl[32];
+        if (curG >= 0 && curG < (int)g_app.shmCopy.garageCarCount) {
+            std::snprintf(gLbl, sizeof(gLbl), "%s %d/%u", isLocked ? "★" : "Авто", curG + 1, g_app.shmCopy.garageCarCount);
+        } else {
+            std::snprintf(gLbl, sizeof(gLbl), "Авто (%u)", g_app.shmCopy.garageCarCount);
+        }
+        DrawButton(hdc, BTN_GARAGE_PREV, gx,      10, gx + 24,  28, "◄", Col::BORDER, Col::TEXT, g_app.fnt7B);
+        DrawButton(hdc, BTN_GARAGE_AUTO, gx + 27, 10, gx + 103, 28, gLbl, isLocked ? Col::SLIDER_ACC : Col::BORDER, isLocked ? Col::SLIDER_ACC : Col::TEXT, g_app.fnt7B);
+        DrawButton(hdc, BTN_GARAGE_NEXT, gx + 106, 10, gx + 130, 28, "►", Col::BORDER, Col::TEXT, g_app.fnt7B);
+    }
 
     std::string connLbl = conn ? "● Подключено к игре" : "● Ожидание nfs.exe";
     DrawClippedUtf8(hdc, WIN_W - 210, 13, WIN_W - 16, 29, connLbl, g_app.fnt8B, conn ? Col::SLIDER_POS : Col::SLIDER_ACC);
@@ -984,6 +1053,8 @@ static void PaintTabEdit(HDC hdc, int x0, int y0, int W, int H) {
                 );
                 stN = dec.stageName; brN = dec.brandName; rawBr = dec.isRawBrand;
                 if (pi.hasPhys) phN = ProStreetMeta::toHex8(pi.physKey);
+                std::string tmpBh = dec.brandHash;
+                g_app.enrichPartDisplayFromDb(dbSlot, k, stN, brN, tmpBh, rawBr, &phN);
             } else if (dbSlot) {
                 auto iti = dbSlot->items.find(k);
                 if (iti != dbSlot->items.end()) {
@@ -1575,6 +1646,39 @@ static void HandleButtonClick(int id) {
         case BTN_INST_LIST_DN:
             g_app.scrollInstallList += 5;
             break;
+        case BTN_GARAGE_PREV:
+        case BTN_GARAGE_NEXT: {
+            uint32_t cnt = g_app.shmCopy.garageCarCount;
+            if (cnt > 0) {
+                int curG = g_app.shmCopy.selectedGarageIdx;
+                if (curG < 0 || curG >= (int)cnt) curG = 0;
+                uint32_t nextG = (id == BTN_GARAGE_NEXT)
+                    ? static_cast<uint32_t>((curG + 1) % (int)cnt)
+                    : static_cast<uint32_t>((curG - 1 + (int)cnt) % (int)cnt);
+                std::string msg; bool ok = false;
+                if (g_app.bridge.sendCommand(CMD_SELECT_GARAGE_CAR, nextG, 0u, 0.0f, true, &msg, &ok)) {
+                    g_app.flashOk = ok;
+                    g_app.flashMsg = (ok ? "✓ " : "✗ ") + msg;
+                    g_app.flashTick = GetTickCount();
+                    g_app.statusLine = "Статус: " + g_app.flashMsg;
+                    g_app.browseIdx = -1;
+                    g_app.hasBaseSliders = false;
+                }
+            }
+            break;
+        }
+        case BTN_GARAGE_AUTO: {
+            std::string msg; bool ok = false;
+            if (g_app.bridge.sendCommand(CMD_SELECT_GARAGE_CAR, 0u, 1u, 0.0f, true, &msg, &ok)) {
+                g_app.flashOk = ok;
+                g_app.flashMsg = (ok ? "✓ " : "✗ ") + msg;
+                g_app.flashTick = GetTickCount();
+                g_app.statusLine = "Статус: " + g_app.flashMsg;
+                g_app.browseIdx = -1;
+                g_app.hasBaseSliders = false;
+            }
+            break;
+        }
     }
     InvalidateRect(g_app.hwnd, nullptr, FALSE);
 }
