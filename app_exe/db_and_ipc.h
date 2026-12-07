@@ -479,6 +479,7 @@ class GameBridge {
     HANDLE          hMap = nullptr;
     HANDLE          hCmdEvent = nullptr;
     HANDLE          hAckEvent = nullptr;
+    HANDLE          hDataEvent = nullptr;
     ShmSharedState* shm  = nullptr;
     DWORD           attachedPid = 0;
     uint32_t        lastConnectTryTick = 0;
@@ -496,6 +497,7 @@ public:
 
     std::string getStatus() const { return statusText; }
     DWORD getPid() const { return attachedPid; }
+    HANDLE getDataEvent() const { return hDataEvent; }
 
     void ensureSharedMem() {
         if (!hCmdEvent) {
@@ -503,6 +505,9 @@ public:
         }
         if (!hAckEvent) {
             hAckEvent = CreateEventA(nullptr, FALSE, FALSE, SHM_ACK_EVENT_NAME);
+        }
+        if (!hDataEvent) {
+            hDataEvent = CreateEventA(nullptr, FALSE, FALSE, SHM_DATA_EVENT_NAME);
         }
         if (shm) return;
 
@@ -632,6 +637,7 @@ public:
     // В ASI-режиме закрытие GUI не выгружает statsEdps.asi из nfs.exe —
     // повторный запуск statsEdps.exe мгновенно переподключится к работающей игре.
     void shutdownAndUnload() {
+        if (hDataEvent) { CloseHandle(hDataEvent); hDataEvent = nullptr; }
         if (hAckEvent) { CloseHandle(hAckEvent); hAckEvent = nullptr; }
         if (hCmdEvent) { CloseHandle(hCmdEvent); hCmdEvent = nullptr; }
         if (shm) { UnmapViewOfFile(shm); shm = nullptr; }

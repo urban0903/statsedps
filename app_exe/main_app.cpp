@@ -1910,6 +1910,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_TIMER: {
             g_app.bridge.tickConnect(g_app.dbs);
+            // Fallthrough logic shared via WM_USER+1 wakeup
+            SendMessageW(hwnd, WM_USER + 1, 0, 0);
+            return 0;
+        }
+        case WM_USER + 1: {
             bool fastChg = false, catChg = false;
             g_app.bridge.readFastSnapshot(g_app.shmCopy, g_app.lastFastSeq, fastChg);
             g_app.bridge.readCatalogSnapshot(g_app.shmCopy, g_app.lastCatSeq, catChg);
@@ -1961,6 +1966,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     g_app.rebuildDetailRows();
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
+                UpdateWindow(hwnd);
             } else if (!g_app.flashMsg.empty() && (GetTickCount() - g_app.flashTick) >= 4000u) {
                 g_app.flashMsg.clear();
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -2228,10 +2234,23 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
     ShowWindow(g_app.hwnd, nCmdShow);
     UpdateWindow(g_app.hwnd);
 
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    g_app.bridge.ensureSharedMem();
+    MSG msg{};
+    bool running = true;
+    while (running) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { running = false; break; }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!running) break;
+
+        HANDLE hDataEvt = g_app.bridge.getDataEvent();
+        DWORD count = hDataEvt ? 1u : 0u;
+        DWORD waitRes = MsgWaitForMultipleObjects(count, hDataEvt ? &hDataEvt : nullptr, FALSE, 250u, QS_ALLINPUT);
+        if (hDataEvt && waitRes == WAIT_OBJECT_0) {
+            SendMessageW(g_app.hwnd, WM_USER + 1, 0, 0);
+        }
     }
     if (pTimeEnd) pTimeEnd(4);
     if (hWinmm) FreeLibrary(hWinmm);

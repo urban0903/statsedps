@@ -26,6 +26,7 @@ static uint32_t g_nfsBase      = 0x00400000u;
 static HANDLE   g_hMap         = nullptr;
 static HANDLE   g_hCmdEvent    = nullptr;
 static HANDLE   g_hAckEvent    = nullptr;
+static HANDLE   g_hDataEvent   = nullptr;
 static ShmSharedState* g_shm   = nullptr;
 static HANDLE   g_hWorker      = nullptr;
 static std::atomic<bool> g_stopWorker{false};
@@ -1945,9 +1946,23 @@ static void ExecuteMainThreadJob() {
         if (g_mtJob.sculptSlot < static_cast<uint32_t>(AUTOSCULPT_READ_SLOTS) &&
             g_mtJob.sculptZone < 10u) {
             float v = std::max(0.0f, std::min(1.0f, g_mtJob.sculptVal));
-            uint32_t rel = 0x188Cu + 4u + g_mtJob.sculptSlot * 0x30u + g_mtJob.sculptZone * 4u;
+            uint8_t pctByte = static_cast<uint8_t>(std::lround(v * 100.0f));
+            // 1. Постоянная запись в FECustomizationRecord + 0x56C + slot*11 + zone (uint8_t 0..100)
+            for (int c = 0; c < g_mtJob.crTargetCount; ++c) {
+                uint32_t cr = g_mtJob.crTargets[c];
+                if (SafeWrite(cr + 0x56Cu + g_mtJob.sculptSlot * 11u + g_mtJob.sculptZone, &pctByte, 1)) {
+                    g_mtJob.outWrittenCount++;
+                }
+            }
+            // 2. Запись в живые Blueprint + 0x1890 + slot*0x30 + zone*4 + установка dirty=1 (+0x2C)
+            uint32_t slotBase = 0x1890u + g_mtJob.sculptSlot * 0x30u;
             for (int b = 0; b < g_mtJob.bpTargetCount; ++b) {
-                if (SafeWriteF32(g_mtJob.bpTargets[b] + rel, v)) g_mtJob.outWrittenCount++;
+                uint32_t bp = g_mtJob.bpTargets[b];
+                if (SafeWriteF32(bp + slotBase + g_mtJob.sculptZone * 4u, v)) {
+                    uint8_t dirty = 1;
+                    SafeWrite(bp + slotBase + 0x2Cu, &dirty, 1);
+                    g_mtJob.outWrittenCount++;
+                }
             }
             if (g_mtJob.outWrittenCount > 0 && g_mtJob.doDynoRecalc) {
                 g_mtJob.outDynoOk = runDynoRecalcNow(g_mtJob.bpAddr, g_mtJob.pvehArg, g_mtJob.mode);
@@ -2605,6 +2620,9 @@ static void HandleCommand(
         g_mtJob.sculptZone = sZone;
         g_mtJob.sculptVal  = std::max(0.0f, std::min(1.0f, fp));
 
+        if (IsValidPtr(g_ws.activeCustRecAddr) && IsLiveCustRec(g_ws.activeCustRecAddr, 0)) {
+            g_mtJob.crTargets[g_mtJob.crTargetCount++] = g_ws.activeCustRecAddr;
+        }
         auto addBpTarget = [&](uint32_t bp) {
             if (!IsValidPtr(bp) || g_mtJob.bpTargetCount >= MainThreadJob::MAX_BATCH_BPS) return;
             for (int i = 0; i < g_mtJob.bpTargetCount; ++i) if (g_mtJob.bpTargets[i] == bp) return;
@@ -2833,11 +2851,37 @@ static void HandleCommand(
     }
 }
 
+// Прямое чтение pvehArg для всех карьерных машин из UserProfile + 0x240 (FECarRecord, шаг 0x18)
+static void SyncPvehArgsFromUserProfile(uint32_t& ioLastTick) {
+    uint32_t now = GetTickCount();
+    if (ioLastTick != 0 && (now - ioLastTick) < 1000u) return;
+    ioLastTick = now;
+
+    uint32_t userProfile = SafeReadU32(g_nfsBase + 0x6B0EACu);
+    if (!IsValidPtr(userProfile)) return;
+
+    for (uint32_t i = 0; i < 240u; ++i) {
+        uint32_t rec = userProfile + 0x240u + i * 0x18u;
+        uint8_t cIdx = 0xFFu;
+        if (!SafeRead(rec + 0x14u, &cIdx, 1) || cIdx > 80u) continue;
+        uint32_t pvehArg = SafeReadU32(rec + 0x04u);
+        if (pvehArg == 0) continue;
+        uint32_t entry = userProfile + 0x28B0u + static_cast<uint32_t>(cIdx) * 0x1870u;
+        uint32_t h = SafeReadU32(entry);
+        if ((h & 0xFFFF0000u) != 0x3FFF0000u) continue;
+        uint32_t ct = SafeReadU32(entry + 0x17FCu);
+        if (ct != 0 && g_ws.pvehArgByCtHash.find(ct) == g_ws.pvehArgByCtHash.end()) {
+            g_ws.pvehArgByCtHash[ct] = pvehArg;
+        }
+    }
+}
+
 static DWORD WINAPI WorkerThreadProc(LPVOID) {
     uint32_t lastSeenHookSeq = 0;
     HookGarageSnap localSnap = {};
     bool haveSnap = false;
     uint32_t lastCmdHandled = 0;
+    uint32_t lastProfPvehSyncTick = 0;
 
     while (!g_stopWorker.load()) {
         if (!g_shm) { Sleep(50); continue; }
@@ -2867,6 +2911,8 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         if (!g_ws.vltReady) {
             EnsureVltIndexed(haveSnap ? localSnap.pvehCollPtr : 0u);
         }
+
+        SyncPvehArgsFromUserProfile(lastProfPvehSyncTick);
 
         // Читаем корень владения (careerEntry, bpSlot, custRec, bpPtr, ctHash, carMode) из 0x00533D88
         ActiveCareerContext careerCtx = {};
@@ -3113,6 +3159,18 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             std::atomic_thread_fence(std::memory_order_release);
             g_shm->cmdAckSeq = reqSeq;
             if (g_hAckEvent) SetEvent(g_hAckEvent);
+
+            // Сразу подхватываем обновлённый снимок Дино, созданный во время HandleCommand,
+            // чтобы новые P1..P7, V, HP, 0-60 улетели в GUI в этом же цикле (< 1 мс)!
+            uint32_t sPost = g_hookSnapSeq.load(std::memory_order_acquire);
+            if (sPost != 0 && (sPost & 1u) == 0 && sPost != lastSeenHookSeq) {
+                HookGarageSnap tmp;
+                std::memcpy(&tmp, &g_pubSnap, sizeof(tmp));
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (g_hookSnapSeq.load(std::memory_order_acquire) == sPost) {
+                    localSnap = tmp; lastSeenHookSeq = sPost; haveSnap = true;
+                }
+            }
             if (g_shm->cmdType == CMD_RESCAN_BP || g_shm->cmdType == CMD_CYCLE_BP) {
                 activeBp = ResolveActiveBp(
                     g_ws.activeCanonHash, g_monCtxMode,
@@ -3361,6 +3419,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         }
         std::atomic_thread_fence(std::memory_order_release);
         g_shm->fastSeq = g_shm->fastSeq + 1;
+        if (g_hDataEvent) SetEvent(g_hDataEvent);
         }
 
         // Update Catalog only when car or w1 changes
@@ -3422,6 +3481,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             }
             std::atomic_thread_fence(std::memory_order_release);
             g_shm->catalogSeq = g_shm->catalogSeq + 1;
+            if (g_hDataEvent) SetEvent(g_hDataEvent);
         }
 
         bool hotMode = inTuningUi || ((now - g_ws.lastActiveActivityTick) < 2500u);
@@ -3438,6 +3498,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
     if (g_hMtDoneEvt) { CloseHandle(g_hMtDoneEvt); g_hMtDoneEvt = nullptr; }
     if (g_trampMem) { VirtualFree(g_trampMem, 0, MEM_RELEASE); g_trampMem = nullptr; }
     if (g_shm) { g_shm->dllUnloaded = 1; UnmapViewOfFile(g_shm); g_shm = nullptr; }
+    if (g_hDataEvent) { CloseHandle(g_hDataEvent); g_hDataEvent = nullptr; }
     if (g_hAckEvent) { CloseHandle(g_hAckEvent); g_hAckEvent = nullptr; }
     if (g_hCmdEvent) { CloseHandle(g_hCmdEvent); g_hCmdEvent = nullptr; }
     if (g_hMap) { CloseHandle(g_hMap); g_hMap = nullptr; }
@@ -3456,6 +3517,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*lpReserved*/) {
         if (!g_hMap) return FALSE;
         g_hCmdEvent = CreateEventA(nullptr, FALSE, FALSE, SHM_CMD_EVENT_NAME);
         g_hAckEvent = CreateEventA(nullptr, FALSE, FALSE, SHM_ACK_EVENT_NAME);
+        g_hDataEvent = CreateEventA(nullptr, FALSE, FALSE, SHM_DATA_EVENT_NAME);
         g_shm = reinterpret_cast<ShmSharedState*>(MapViewOfFile(g_hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ShmSharedState)));
         if (!g_shm) { CloseHandle(g_hMap); g_hMap = nullptr; return FALSE; }
         if (g_shm->magic != SHM_MAGIC || g_shm->version != SHM_VERSION) {
