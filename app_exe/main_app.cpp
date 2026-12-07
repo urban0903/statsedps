@@ -202,6 +202,7 @@ struct AppState {
     std::array<float, 21> tempInitVals{};
 
     std::string activeBaseHash, activeModeKey;
+    uint32_t activeCustRecSeen = 0;
     std::string statusLine = "Статус: Готов к работе";
     std::string flashMsg;
     bool flashOk = true;
@@ -1923,10 +1924,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (fastChg && g_app.shmCopy.baseHash[0] != '\0') {
                 std::string bh = g_app.shmCopy.baseHash;
                 std::string mk = GetModeMeta(g_app.shmCopy.carMode).key;
-                if (bh != g_app.activeBaseHash || mk != g_app.activeModeKey) {
-                    bool carChg = (bh != g_app.activeBaseHash);
+                if (bh != g_app.activeBaseHash || mk != g_app.activeModeKey ||
+                    (g_app.shmCopy.activeCustRecAddr != 0 && g_app.shmCopy.activeCustRecAddr != g_app.activeCustRecSeen)) {
+                    bool carChg = (bh != g_app.activeBaseHash) ||
+                                  (g_app.shmCopy.activeCustRecAddr != 0 && g_app.shmCopy.activeCustRecAddr != g_app.activeCustRecSeen);
                     g_app.activeBaseHash = bh;
                     g_app.activeModeKey  = mk;
+                    if (g_app.shmCopy.activeCustRecAddr != 0) g_app.activeCustRecSeen = g_app.shmCopy.activeCustRecAddr;
                     g_app.browseIdx = -1;
                     g_app.scrollSame = g_app.scrollDiff = g_app.scrollInstallList = 0;
                     g_app.hasBaseSliders = false;

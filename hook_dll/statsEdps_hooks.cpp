@@ -37,11 +37,13 @@ using LookupPartFn = uint32_t(__cdecl*)(uint32_t outPart, uint32_t carType0, uin
 using ThisCall0Fn  = uint32_t(__cdecl*)(uint32_t targetFn, void* thisPtr);
 using ThisCall1Fn  = uint32_t(__cdecl*)(uint32_t targetFn, void* thisPtr, uint32_t a1);
 using ThisCall2Fn  = uint32_t(__cdecl*)(uint32_t targetFn, void* thisPtr, uint32_t a1, uint32_t a2);
+using ThisCall3Fn  = uint32_t(__cdecl*)(uint32_t targetFn, void* thisPtr, uint32_t a1, uint32_t a2, uint32_t a3);
 static CalcP1P7Fn   g_callCalcP1P7   = nullptr;
 static LookupPartFn g_callLookupPart = nullptr;
 static ThisCall0Fn  g_callThis0      = nullptr;
 static ThisCall1Fn  g_callThis1      = nullptr;
 static ThisCall2Fn  g_callThis2      = nullptr;
+static ThisCall3Fn  g_callThis3      = nullptr;
 
 // Main-thread safe dispatcher (WH_GETMESSAGE on nfs.exe main window thread)
 static HWND    g_gameHwnd   = nullptr;
@@ -904,6 +906,17 @@ static bool InstallAllHooks() {
     e.b(0x5F); e.b(0x5E); e.b(0x5D); e.b(0x5B);
     e.b(0xC3);
 
+    g_callThis3 = reinterpret_cast<ThisCall3Fn>(e.curPtr());
+    e.b(0x53); e.b(0x55); e.b(0x56); e.b(0x57);
+    e.b(0x8B); e.b(0x44); e.b(0x24); e.b(0x14); // mov eax, [esp+0x14] (targetFn)
+    e.b(0x8B); e.b(0x4C); e.b(0x24); e.b(0x18); // mov ecx, [esp+0x18] (thisPtr)
+    e.b(0xFF); e.b(0x74); e.b(0x24); e.b(0x24); // push dword ptr [esp+0x24] (a3)
+    e.b(0xFF); e.b(0x74); e.b(0x24); e.b(0x24); // push dword ptr [esp+0x24] (a2)
+    e.b(0xFF); e.b(0x74); e.b(0x24); e.b(0x24); // push dword ptr [esp+0x24] (a1)
+    e.b(0xFF); e.b(0xD0);                       // call eax
+    e.b(0x5F); e.b(0x5E); e.b(0x5D); e.b(0x5B);
+    e.b(0xC3);
+
     // 1. Hook nfs.exe+2851B0 (5B)
     uint32_t st1 = e.curAddr();
     e.callRel(g_nfsBase + 0x26C030u);
@@ -1429,6 +1442,23 @@ static bool ReadSlidersFromBp(uint32_t bp, float outVals[NUM_SLIDERS], int& outN
     return true;
 }
 
+// Прямое чтение ползунков из постоянной записи сейва FECustomizationRecord + 0x730 (32 float подряд)
+static bool ReadSlidersFromCustRec(uint32_t cr, float outVals[NUM_SLIDERS], int& outNzCount) {
+    outNzCount = 0;
+    if (!IsValidPtr(cr)) return false;
+    float raw[32] = {};
+    if (!SafeRead(cr + 0x730u, raw, sizeof(raw))) return false;
+    for (int i = 0; i < NUM_SLIDERS; ++i) {
+        int idx = SLIDER_DEFS[i].bpIdx;
+        if (idx < 0 || idx >= 32) return false;
+        float fv = raw[idx];
+        if (!IsFiniteFloat(fv) || std::fabs(fv) > 1.05f) return false;
+        outVals[i] = fv;
+        if (std::fabs(fv) > 1e-4f) outNzCount++;
+    }
+    return true;
+}
+
 static uint64_t CalcBpQuickSig(uint32_t bp, int& outUpgCnt, int& outNzCnt) {
     uint64_t h = 1469598103934665603ULL;
     outUpgCnt = 0;
@@ -1669,6 +1699,24 @@ static BOOL CALLBACK FindGameWindowProc(HWND hwnd, LPARAM lParam) {
 }
 
 // Leaf SEH wrappers (no C++ objects with destructors -> safe under /EHsc)
+static bool SafeCallBlueprintSetPart(uint32_t bp, uint32_t feSlot, const uint32_t dbPart[4]) {
+    if (!g_callThis3 || !IsValidPtr(bp) || !dbPart) return false;
+    uint32_t localPart[4];
+    std::memcpy(localPart, dbPart, 16);
+    localPart[0] = (localPart[0] & 0xFFFFFF00u) | 1u;
+#if defined(_MSC_VER)
+    __try {
+        g_callThis3(g_nfsBase + 0x37FDB0u, reinterpret_cast<void*>(bp), feSlot, reinterpret_cast<uint32_t>(localPart), 1u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    g_callThis3(g_nfsBase + 0x37FDB0u, reinterpret_cast<void*>(bp), feSlot, reinterpret_cast<uint32_t>(localPart), 1u);
+    return true;
+#endif
+}
+
 static bool SafeCallLookupPart(uint32_t outPart[4], uint32_t carType0, uint32_t a, uint32_t b, uint32_t c, uint32_t feSlot) {
     if (!g_callLookupPart) return false;
 #if defined(_MSC_VER)
@@ -1877,10 +1925,10 @@ static void ExecuteMainThreadJob() {
             if (!IsValidPtr(bp)) continue;
 
             if (g_mtJob.partHaveVerified && IsValidPtr(g_mtJob.partVerifiedDb[1])) {
-                uint32_t dbCopy[4];
-                std::memcpy(dbCopy, g_mtJob.partVerifiedDb, 16);
-                dbCopy[0] = (dbCopy[0] & 0xFFFFFF00u) | 1u;
-                if (SafeWrite(bp + off, dbCopy, 16)) g_mtJob.outBpApplied++;
+                // Нативный вызов Blueprint::SetPart (0x0077FDB0) — сам проверяет совместимость и обновляет флаги!
+                if (SafeCallBlueprintSetPart(bp, g_mtJob.partFeSlot, g_mtJob.partVerifiedDb)) {
+                    g_mtJob.outBpApplied++;
+                }
             } else {
                 uint32_t curW1 = SafeReadU32(bp + off + 0x04u);
                 uint32_t curW2 = SafeReadU32(bp + off + 0x08u);
@@ -1914,10 +1962,9 @@ static void ExecuteMainThreadJob() {
             if (g_mtJob.partFeSlot == 10u && g_mtJob.partRearFeSlot != 0) {
                 uint32_t rOff = 0x58u + g_mtJob.partRearFeSlot * 0x10u;
                 if (g_mtJob.partHaveVerifiedRear && IsValidPtr(g_mtJob.partVerifiedRearDb[1])) {
-                    uint32_t rCopy[4];
-                    std::memcpy(rCopy, g_mtJob.partVerifiedRearDb, 16);
-                    rCopy[0] = (rCopy[0] & 0xFFFFFF00u) | 1u;
-                    if (SafeWrite(bp + rOff, rCopy, 16)) g_mtJob.outRearSynced = true;
+                    if (SafeCallBlueprintSetPart(bp, g_mtJob.partRearFeSlot, g_mtJob.partVerifiedRearDb)) {
+                        g_mtJob.outRearSynced = true;
+                    }
                 } else {
                     uint32_t rW1 = SafeReadU32(bp + rOff + 0x04u);
                     uint32_t dArr = 0, rCnt = 0;
@@ -3183,6 +3230,19 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
 
         float bpSliders[NUM_SLIDERS] = {}; int bpSliderNz = 0;
         bool hasBpSliders = (activeBp != 0) && ReadSlidersFromBp(activeBp, bpSliders, bpSliderNz);
+        float crSliders[NUM_SLIDERS] = {}; int crSliderNz = 0;
+        bool hasCrSliders = hasCareerCtx && ReadSlidersFromCustRec(careerCtx.custRec, crSliders, crSliderNz);
+        // Вне экрана Тюнинга постоянная запись FECustomizationRecord + 0x730 — самый надёжный источник:
+        // она никогда не обнуляется при пересоздании Blueprint!
+        if (hasCrSliders && (!hasBpSliders || (bpSliderNz == 0 && crSliderNz > 0))) {
+            std::memcpy(bpSliders, crSliders, sizeof(bpSliders));
+            bpSliderNz = crSliderNz;
+            hasBpSliders = true;
+        } else if (hasCrSliders && !inTuningUi) {
+            std::memcpy(bpSliders, crSliders, sizeof(bpSliders));
+            bpSliderNz = crSliderNz;
+            hasBpSliders = true;
+        }
 
         uint32_t upgIdx[NUM_UPGRADE_PARTS] = {};
         std::string upgShort[NUM_UPGRADE_PARTS], partsSig;
