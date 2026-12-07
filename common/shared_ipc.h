@@ -56,6 +56,7 @@ enum IpcCommandType : uint32_t {
     CMD_RESET_SLIDERS       = 6, // zero all unlocked sliders in Career + BP + TuningData + UI
     CMD_SET_AUTOSCULPT      = 7, // param1 = sculptSlot (0..13), param2 = zone (0..9) | (deferRecalc<<8), fparam = 0..1
     CMD_SELECT_GARAGE_CAR   = 8, // param1 = garageIdx (0..31), param2 = 0 (lock) | 1 (auto)
+    CMD_PREVIEW_PART        = 9, // param1 = inspectRowIdx (0..9), param2 = targetIdx (or 0xFFFFFFFF to clear)
 };
 
 #pragma pack(push, 1)
@@ -192,6 +193,13 @@ struct ShmSharedState {
     uint8_t  manualGarageLock;
     uint8_t  padG[3];
     ShmGarageCarItem garageCars[MAX_GARAGE_CARS];
+
+    // Non-destructive part preview (what-if Dyno recalc on isolated Blueprint copy)
+    uint8_t previewActive;
+    uint8_t previewSlotRow;
+    uint8_t previewTargetIdx;
+    uint8_t previewPad;
+    float   previewVals[21];
 
     // --- Catalog state (seqlock, updated only when car or w1 changes) ---
     volatile uint32_t catalogSeq;

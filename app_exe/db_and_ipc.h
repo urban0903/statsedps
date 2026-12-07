@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <commdlg.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -78,6 +79,247 @@ inline bool FileExistsUtf8(const std::string& p) {
     return (a != INVALID_FILE_ATTRIBUTES) && ((a & FILE_ATTRIBUTE_DIRECTORY) == 0);
 }
 
+
+// ============================================================================
+// Track Spline Database & 1D QSS Simulator (for T_recommended calculations)
+// Loads db_*.txt / GRIP_cfg*.txt / SPEED_cfg*.txt from splines\ folder
+// ============================================================================
+struct SplineSimResult {
+    bool  valid    = false;
+    float tLap1    = 0.0f;
+    float tFlying  = 0.0f;
+    float tBase    = 0.0f;
+    float kTrack   = 0.0f;
+    float kCar     = 0.0f;
+    float ratio    = 0.0f;
+    float tRec     = 0.0f;
+    float vTopKmh  = 0.0f;
+};
+
+struct SplineTrackEntry {
+    std::string fileName;
+    std::string trackName;
+    int   raceMode    = 6;      // 6=Grip, 12=TimeAttack, 3=Speed, 16=Drag
+    int   laps        = 1;
+    float distEngineM = 0.0f;
+    float dbKTrack    = 0.0f;
+    float dbKCar      = -100.0f;
+    float dbFlying    = 0.0f;
+    bool  hasTwoLaps  = false;
+    std::vector<float> ds;      // N-1 segment lengths (3D)
+    std::vector<float> kappa;   // N local curvatures (2D rx,rz)
+
+    const char* modeLabel() const {
+        if (raceMode == 12) return "Time Attack";
+        if (raceMode == 3)  return "Speed";
+        if (raceMode == 16) return "Drag";
+        return "Grip";
+    }
+
+    SplineSimResult simulate(const float vals[21], uint32_t carMode) const {
+        SplineSimResult res;
+        size_t nAll = kappa.size();
+        if (nAll < 4 || ds.size() < nAll - 1) return res;
+
+        float P3 = vals[2];
+        float P4 = vals[3];
+        float P5 = vals[4];
+        float P6 = vals[5];
+        float P7 = vals[6];
+        if (P3 <= 1.0f || P4 <= 0.01f || P5 <= 0.01f) return res;
+
+        const float g = 9.81f;
+        float vTop = (P7 > 1e-7f) ? std::cbrt(P3 / P7) : 150.0f;
+        res.vTopKmh = vTop * 3.6f;
+
+        std::vector<float> v(nAll, vTop);
+        for (size_t i = 0; i < nAll; ++i) {
+            float den = kappa[i] - 2.0f * P6 * P4;
+            if (den > 1e-7f) {
+                float vl = std::sqrt((2.0f * g * P4) / den);
+                if (vl < v[i]) v[i] = vl;
+            }
+        }
+
+        // Forward acceleration pass with friction circle
+        v[0] = 0.0f;
+        for (size_t i = 0; i + 1 < nAll; ++i) {
+            float vi = v[i];
+            float v2 = vi * vi;
+            float alatMax = 2.0f * (g + P6 * v2) * P4;
+            float alat    = kappa[i] * v2;
+            float u = (alatMax > 1e-5f) ? std::min(1.0f, alat / alatMax) : 1.0f;
+            float fc = std::sqrt(std::max(0.0f, 1.0f - u * u));
+            float aGrip = (g + P6 * v2) * P5 * fc;
+            float aEng  = P3 / std::max(vi, 1.0f);
+            float aAcc  = std::min(aEng, aGrip) - P7 * v2;
+            float vn2   = v2 + 2.0f * aAcc * ds[i];
+            float vn    = (vn2 > 0.0f) ? std::sqrt(vn2) : 0.0f;
+            if (vn < v[i + 1]) v[i + 1] = vn;
+        }
+
+        // Backward braking pass with friction circle
+        for (size_t i = nAll - 1; i > 0; --i) {
+            float vn = v[i];
+            float v2 = vn * vn;
+            float alatMax = 2.0f * (g + P6 * v2) * P4;
+            float alat    = kappa[i] * v2;
+            float u = (alatMax > 1e-5f) ? std::min(1.0f, alat / alatMax) : 1.0f;
+            float fc = std::sqrt(std::max(0.0f, 1.0f - u * u));
+            float aBrk = (g + P6 * v2) * P5 * fc + P7 * v2;
+            float vp2  = v2 + 2.0f * aBrk * ds[i - 1];
+            float vp   = (vp2 > 0.0f) ? std::sqrt(vp2) : 0.0f;
+            if (vp < v[i - 1]) v[i - 1] = vp;
+        }
+
+        size_t nLap = hasTwoLaps ? (nAll / 2) : nAll;
+        float t1 = 0.0f;
+        for (size_t i = 0; i + 1 < nLap; ++i) {
+            t1 += (2.0f * ds[i]) / std::max(v[i] + v[i + 1], 0.5f);
+        }
+        float t2 = 0.0f;
+        if (hasTwoLaps) {
+            for (size_t i = nLap; i + 1 < nAll; ++i) {
+                t2 += (2.0f * ds[i]) / std::max(v[i] + v[i + 1], 0.5f);
+            }
+        }
+
+        res.tLap1   = t1;
+        res.tFlying = hasTwoLaps ? t2 : 0.0f;
+        if (raceMode == 12 && hasTwoLaps) {
+            res.tBase = t2;
+        } else if (raceMode == 3 || raceMode == 16 || !hasTwoLaps) {
+            res.tBase = t1;
+        } else {
+            res.tBase = t1 + static_cast<float>(std::max(1, laps) - 1) * t2;
+        }
+
+        if (dbKTrack > 0.001f) {
+            res.kTrack = dbKTrack;
+        } else if (raceMode == 16) {
+            res.kTrack = 2.0f;
+        } else {
+            float baseK = 25.0f + 4.0f * (distEngineM / 1000.0f);
+            res.kTrack = (raceMode == 12 && laps > 0) ? (baseK / static_cast<float>(laps)) : baseK;
+        }
+
+        // Рейтинг авто V (индекс зависит от режима: Grip=7, Drift=8, Drag=9, Speed=10)
+        int vIdx = (carMode == 1) ? 8 : ((carMode == 2) ? 9 : ((carMode == 3) ? 10 : 7));
+        float V = vals[vIdx];
+        // Нормировка Ratio [0..1] (0..1000 по шкале рейтинга ProStreet)
+        res.ratio = std::max(0.0f, std::min(1.0f, V / 1000.0f));
+        if (raceMode == 6 || raceMode == 12 || carMode == 0) {
+            res.kCar = -80.0f - 20.0f * res.ratio;
+        } else {
+            res.kCar = (dbKCar < -1.0f) ? dbKCar : (-80.0f - 20.0f * res.ratio);
+        }
+        res.tRec  = res.tBase - (res.kTrack * res.kCar) / 100.0f;
+        res.valid = true;
+        return res;
+    }
+};
+
+struct SplineDatabase {
+    std::string dirPath;
+    std::vector<SplineTrackEntry> tracks;
+
+    static bool parseFile(const std::string& fullPath, const std::string& fileName, SplineTrackEntry& out) {
+        std::ifstream f(Utf8ToWide(fullPath));
+        if (!f.is_open()) return false;
+        out = SplineTrackEntry{};
+        out.fileName = fileName;
+        out.trackName = fileName;
+
+        std::vector<float> rx, ry, rz;
+        std::string line;
+        bool inCsv = false;
+        while (std::getline(f, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (line.empty()) continue;
+            if (!inCsv) {
+                if (line.rfind("idx,", 0) == 0) { inCsv = true; continue; }
+                size_t eq = line.find('=');
+                if (eq != std::string::npos) {
+                    std::string k = line.substr(0, eq);
+                    std::string v = line.substr(eq + 1);
+                    if (k == "track_name")         out.trackName   = v;
+                    else if (k == "race_mode")     out.raceMode    = std::atoi(v.c_str());
+                    else if (k == "laps")          out.laps        = std::max(1, std::atoi(v.c_str()));
+                    else if (k == "dist_engine_m") out.distEngineM = static_cast<float>(std::atof(v.c_str()));
+                    else if (k == "k_track")       out.dbKTrack    = static_cast<float>(std::atof(v.c_str()));
+                    else if (k == "k_car")         out.dbKCar      = static_cast<float>(std::atof(v.c_str()));
+                    else if (k == "t_flying")      out.dbFlying    = static_cast<float>(std::atof(v.c_str()));
+                }
+            } else {
+                // idx,x,y,z,lx,lz,w_left,w_right,offset,rx,rz,camber,v_sim
+                float cols[13] = {};
+                int ci = 0;
+                const char* p = line.c_str();
+                while (*p && ci < 13) {
+                    char* endp = nullptr;
+                    cols[ci++] = std::strtof(p, &endp);
+                    if (!endp || endp == p) break;
+                    p = (*endp == ',') ? (endp + 1) : endp;
+                }
+                if (ci >= 11) {
+                    rx.push_back(cols[9]);
+                    ry.push_back(cols[2]);
+                    rz.push_back(cols[10]);
+                }
+            }
+        }
+        size_t n = rx.size();
+        if (n < 10) return false;
+
+        out.hasTwoLaps = (out.dbFlying > 0.05f);
+        out.ds.resize(n - 1);
+        float sumD = 0.0f;
+        for (size_t i = 0; i + 1 < n; ++i) {
+            float dx = rx[i + 1] - rx[i], dy = ry[i + 1] - ry[i], dz = rz[i + 1] - rz[i];
+            float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            out.ds[i] = std::max(d, 1e-4f);
+            sumD += out.ds[i];
+        }
+        if (out.distEngineM <= 1.0f) {
+            out.distEngineM = out.hasTwoLaps ? (sumD * 0.5f * out.laps) : sumD;
+        }
+        out.kappa.assign(n, 0.0f);
+        for (size_t i = 1; i + 1 < n; ++i) {
+            float ax = rx[i] - rx[i - 1],     az = rz[i] - rz[i - 1];
+            float bx = rx[i + 1] - rx[i],     bz = rz[i + 1] - rz[i];
+            float cx = rx[i + 1] - rx[i - 1], cz = rz[i + 1] - rz[i - 1];
+            float den = std::hypot(ax, az) * std::hypot(bx, bz) * std::hypot(cx, cz);
+            if (den > 1e-6f) {
+                out.kappa[i] = (std::fabs(ax * bz - az * bx) * 2.0f) / den;
+            }
+        }
+        return true;
+    }
+
+    int loadFromDir(const std::string& dir) {
+        tracks.clear();
+        dirPath = dir;
+        if (dir.empty()) return 0;
+        std::wstring pat = Utf8ToWide(dir + "\\*.txt");
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return 0;
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+            std::string fn = WideToUtf8(fd.cFileName);
+            SplineTrackEntry te;
+            if (parseFile(dir + "\\" + fn, fn, te)) {
+                tracks.push_back(std::move(te));
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        std::sort(tracks.begin(), tracks.end(), [](const SplineTrackEntry& a, const SplineTrackEntry& b) {
+            return a.trackName < b.trackName;
+        });
+        return static_cast<int>(tracks.size());
+    }
+};
+
 // ============================================================================
 // Stock DB & VLT Profiles DB (loads existing .lua files directly!)
 // ============================================================================
@@ -133,6 +375,8 @@ struct Databases {
     bool stockIsEmbedded       = true;
     bool profilesIsEmbedded    = true;
     std::string cfgIniPath;
+    std::string splinesDir;
+    SplineDatabase splineDB;
 
     std::unordered_map<std::string, StockCarEntry> stockDB;
     std::unordered_map<std::string, ProfileCarEntry> profCars;
@@ -160,6 +404,9 @@ struct Databases {
         profilesDbPath.clear();
         loadEmbeddedStockDB();
         loadEmbeddedProfilesDB();
+        loadConfig();
+        if (splinesDir.empty()) splinesDir = GetExeDirUtf8() + "\\splines";
+        splineDB.loadFromDir(splinesDir);
     }
 
     void loadConfig() {
@@ -170,6 +417,7 @@ struct Databases {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
             if (line.rfind("stock_db=", 0) == 0 && line.size() > 9)    stockDbPath    = line.substr(9);
             if (line.rfind("profiles_db=", 0) == 0 && line.size() > 12) profilesDbPath = line.substr(12);
+            if (line.rfind("splines_dir=", 0) == 0 && line.size() > 12) splinesDir = line.substr(12);
         }
     }
 
@@ -178,6 +426,7 @@ struct Databases {
         if (!f.is_open()) return;
         f << "stock_db=" << stockDbPath << "\n";
         f << "profiles_db=" << profilesDbPath << "\n";
+        f << "splines_dir=" << splinesDir << "\n";
     }
 
     static bool extractArray21(const LuaValue* tbl, std::array<float, 21>& out) {

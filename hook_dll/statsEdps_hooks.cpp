@@ -53,7 +53,11 @@ static HANDLE  g_hMtDoneEvt = nullptr;
 static std::atomic<int> g_mtPending{0};
 static volatile uint32_t g_inSelfDynoRecalc = 0;
 static volatile uint32_t g_inSelfBuildBp    = 0;
-alignas(16) static uint8_t g_synthBpBuf[0x2800] = {};
+alignas(16) static uint8_t g_synthBpBuf[0x2800]   = {};
+alignas(16) static uint8_t g_previewBpBuf[0x2800] = {};
+static volatile uint32_t g_inPreviewDynoRecalc = 0;
+static float             g_previewDynoVals[21] = {};
+static volatile uint32_t g_previewDynoSeq      = 0;
 
 // Captured exact pvehArg passed to 00402380 (Attrib::Instance ctor) for live Dyno recalc
 static volatile uint32_t g_lastPvehArg   = 0;
@@ -67,7 +71,8 @@ struct MainThreadJob {
         JOB_WRITE_SLIDERS_AND_RECALC = 3,
         JOB_INSTALL_PART_AND_RECALC = 4,
         JOB_SET_AUTOSCULPT_AND_RECALC = 5,
-        JOB_BUILD_CAREER_BP_AND_RECALC = 6
+        JOB_BUILD_CAREER_BP_AND_RECALC = 6,
+        JOB_PREVIEW_PART_DYNO = 7
     };
     struct SliderWriteOp {
         uint32_t hash = 0;
@@ -840,6 +845,13 @@ extern "C" void __cdecl OnGarageMain(HookRegs* r) {
         curNode = *reinterpret_cast<const uint32_t*>(curNode + 0x0C);
     }
 
+    if (g_inPreviewDynoRecalc != 0) {
+        std::memcpy(g_previewDynoVals, st.cur, sizeof(g_previewDynoVals));
+        g_previewDynoSeq = g_previewDynoSeq + 1;
+        InterlockedExchange(&g_inGarageHook, 0);
+        return;
+    }
+
     if (staticCount > 0) {
         st.carPtr      = carPtr;
         st.ratingPtr   = ratingPtr;
@@ -1200,6 +1212,10 @@ struct WorkerState {
     uint32_t synthBpCustRec = 0;
     uint32_t lastGarageEnumTick = 0;
     uint32_t lastCareerSeqSeen = 0;
+    bool     previewActive = false;
+    uint8_t  previewSlotRow = 0;
+    uint8_t  previewTargetIdx = 0;
+    float    previewVals[21] = {};
 
     std::unordered_map<std::string, std::unordered_map<uint32_t, SliderBound>> boundsCacheByKey;
     std::unordered_map<uint32_t, SliderBound> curBounds;
@@ -1794,6 +1810,21 @@ static BOOL CALLBACK FindGameWindowProc(HWND hwnd, LPARAM lParam) {
 }
 
 // Leaf SEH wrappers (no C++ objects with destructors -> safe under /EHsc)
+static bool SafeCopyBpForPreview(uint32_t srcBp, void* dstBp, size_t len) {
+    if (!IsValidPtr(srcBp) || !dstBp) return false;
+#if defined(_MSC_VER)
+    __try {
+        std::memcpy(dstBp, reinterpret_cast<const void*>(srcBp), len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    std::memcpy(dstBp, reinterpret_cast<const void*>(srcBp), len);
+    return true;
+#endif
+}
+
 static bool SafeCallBuildBlueprint(uint32_t careerEntry, uint32_t bpSlot, void* outBp) {
     if (!g_callThis2 || !IsValidPtr(careerEntry) || !outBp || bpSlot > 2u) return false;
 #if defined(_MSC_VER)
@@ -2161,6 +2192,23 @@ static void ExecuteMainThreadJob() {
                 g_mtJob.outDynoOk = runDynoRecalcNow(synthAddr, g_mtJob.pvehArg, g_mtJob.mode);
             }
         }
+        return;
+    }
+
+    if (g_mtJob.type == MainThreadJob::JOB_PREVIEW_PART_DYNO) {
+        g_mtJob.outDynoOk = false;
+        if (!SafeCopyBpForPreview(g_mtJob.bpAddr, g_previewBpBuf, 0x2400u)) return;
+        uint32_t prevBp = reinterpret_cast<uint32_t>(g_previewBpBuf);
+        if (g_mtJob.partHaveVerified && IsValidPtr(g_mtJob.partVerifiedDb[1])) {
+            SafeCallBlueprintSetPart(prevBp, g_mtJob.partFeSlot, g_mtJob.partVerifiedDb);
+        }
+        if (g_mtJob.partFeSlot == 10u && g_mtJob.partHaveVerifiedRear &&
+            g_mtJob.partRearFeSlot != 0 && IsValidPtr(g_mtJob.partVerifiedRearDb[1])) {
+            SafeCallBlueprintSetPart(prevBp, g_mtJob.partRearFeSlot, g_mtJob.partVerifiedRearDb);
+        }
+        g_inPreviewDynoRecalc = 1;
+        g_mtJob.outDynoOk = runDynoRecalcNow(prevBp, g_mtJob.pvehArg, g_mtJob.mode);
+        g_inPreviewDynoRecalc = 0;
         return;
     }
 }
@@ -2670,6 +2718,7 @@ static void HandleCommand(
             std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg), "Выбранная машина #%u недоступна в памяти", gIdx + 1);
             return;
         }
+        g_ws.previewActive     = false;
         g_ws.manualGarageLock  = true;
         g_ws.selectedGarageIdx = static_cast<int32_t>(gIdx);
         g_ws.activeCareerEntry = car.careerEntry;
@@ -3122,6 +3171,7 @@ static void HandleCommand(
         g_ws.lastUpgKeyHash = 0;
         g_ws.lastFastPubHash = 0;
         g_ws.lastActiveActivityTick = GetTickCount();
+        g_ws.previewActive = false;
         bool anyOk = (applied > 0 || custApplied > 0);
         g_shm->cmdResultOk = anyOk ? 1u : 0u;
         std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg),
@@ -3129,6 +3179,130 @@ static void HandleCommand(
                             : "Ошибка установки [%s]: #%u%s (BP:%d | Карьера:%d%s)",
                       INSPECT_SLOT_DEFS[p1].nameUtf8, idx, rearSynced ? " + зад." : "",
                       applied, custApplied, dynoOk ? " | Дино OK" : "");
+        return;
+    }
+    if (cmdType == CMD_PREVIEW_PART) {
+        if (p2 == 0xFFFFFFFFu || p1 >= NUM_INSPECT_SLOTS) {
+            g_ws.previewActive = false;
+            g_ws.lastFastPubHash = 0;
+            g_shm->cmdResultOk = 1;
+            std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg), "Предпросмотр сброшен");
+            return;
+        }
+        uint32_t primaryBp = g_ws.activeBpAddr;
+        if (!IsValidBlueprint(primaryBp)) {
+            g_ws.previewActive = false;
+            std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg), "Нет активного Blueprint для предпросмотра");
+            return;
+        }
+        uint32_t feSlot = INSPECT_SLOT_DEFS[p1].feSlot;
+        uint32_t idx = p2;
+        uint32_t bpCarType0 = SafeReadU32(primaryBp);
+        uint32_t bpMode = SafeReadU32(primaryBp + 0x2050u);
+
+        uint32_t pvehArg = 0;
+        auto itPveh = g_ws.pvehArgByCtHash.find(bpCarType0);
+        if (itPveh != g_ws.pvehArgByCtHash.end()) pvehArg = itPveh->second;
+        else if (g_lastPvehArg != 0) pvehArg = g_lastPvehArg;
+        if (pvehArg == 0) {
+            g_ws.previewActive = false;
+            std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg), "Нет pvehArg для расчёта предпросмотра");
+            return;
+        }
+
+        uint32_t vltSlotPtr = 0, vltRearBrakePtr = 0;
+        auto itCar = g_ws.vltCars.find(g_ws.activeCanonHash);
+        if (itCar != g_ws.vltCars.end()) { vltSlotPtr = itCar->second.slotPtr[p1]; vltRearBrakePtr = itCar->second.rearBrakePtr; }
+        uint32_t catW1 = g_shm->inspectSlots[p1].meta.w1;
+        uint32_t desiredW1 = IsValidPtr(catW1) ? catW1 : vltSlotPtr;
+        uint32_t desiredPhysKey = (idx < MAX_PART_ITEMS && g_shm->inspectSlots[p1].items[idx].hasPhys)
+                                  ? g_shm->inspectSlots[p1].items[idx].physKey : 0u;
+
+        uint32_t rearBrakeFeSlot = 0;
+        if (feSlot == 10u) {
+            for (uint32_t rs = 9u; rs <= 13u; ++rs) {
+                if (rs == 10u) continue;
+                uint32_t rW1 = SafeReadU32(primaryBp + 0x58u + rs * 0x10u + 4u);
+                if (IsValidPtr(rW1)) {
+                    uint32_t rPl = SafeReadU32(rW1 + 0x18);
+                    if (IsValidPtr(rPl) && TryReadAsciiSafe(SafeReadU32(rPl + 0x10)) == "BRAKE_REAR") { rearBrakeFeSlot = rs; break; }
+                }
+            }
+        }
+
+        auto findP16 = [&](uint32_t tFeSlot, uint32_t tW1, uint32_t tIdx, uint32_t tPhysKey, uint16_t curP, uint32_t outDb[4]) -> bool {
+            g_mtJob = MainThreadJob{};
+            g_mtJob.type          = MainThreadJob::JOB_FIND_PACKED16;
+            g_mtJob.carType0      = bpCarType0;
+            g_mtJob.feSlot        = tFeSlot;
+            g_mtJob.targetW1      = tW1;
+            g_mtJob.targetIdx     = tIdx;
+            g_mtJob.targetPhysKey = tPhysKey;
+            g_mtJob.curPacked     = curP;
+            if (RunMainThreadJob(500u) && g_mtJob.found) {
+                std::memcpy(outDb, g_mtJob.outDbPart, 16);
+                return true;
+            }
+            return false;
+        };
+
+        uint16_t seedP = 0xFFFFu;
+        if (IsValidPtr(g_ws.activeCustRecAddr) && IsLiveCustRec(g_ws.activeCustRecAddr, 0)) {
+            SafeRead(g_ws.activeCustRecAddr + 0x34u + feSlot * 2u, &seedP, 2);
+        }
+        uint32_t dbPart[4] = {};
+        bool haveMain = findP16(feSlot, desiredW1, idx, desiredPhysKey, seedP, dbPart);
+        if (!haveMain && IsValidPtr(vltSlotPtr) && vltSlotPtr != desiredW1) {
+            haveMain = findP16(feSlot, vltSlotPtr, idx, desiredPhysKey, seedP, dbPart);
+        }
+        if (!haveMain) {
+            g_ws.previewActive = false;
+            g_ws.lastFastPubHash = 0;
+            std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg),
+                          "Предпросмотр [%s] #%u: не найдена в БД игры", INSPECT_SLOT_DEFS[p1].nameUtf8, idx);
+            return;
+        }
+
+        uint32_t dbRear[4] = {};
+        bool haveRear = false;
+        if (feSlot == 10u && rearBrakeFeSlot != 0) {
+            uint16_t seedR = 0xFFFFu;
+            if (IsValidPtr(g_ws.activeCustRecAddr) && IsLiveCustRec(g_ws.activeCustRecAddr, 0)) {
+                SafeRead(g_ws.activeCustRecAddr + 0x34u + rearBrakeFeSlot * 2u, &seedR, 2);
+            }
+            haveRear = findP16(rearBrakeFeSlot, vltRearBrakePtr, idx, 0u, seedR, dbRear);
+        }
+
+        uint32_t seqBefore = g_previewDynoSeq;
+        g_mtJob = MainThreadJob{};
+        g_mtJob.type                 = MainThreadJob::JOB_PREVIEW_PART_DYNO;
+        g_mtJob.bpAddr               = primaryBp;
+        g_mtJob.pvehArg              = pvehArg;
+        g_mtJob.mode                 = (bpMode <= 3u) ? bpMode : g_ws.activeMode;
+        g_mtJob.partFeSlot           = feSlot;
+        g_mtJob.partHaveVerified     = true;
+        std::memcpy(g_mtJob.partVerifiedDb, dbPart, 16);
+        g_mtJob.partRearFeSlot       = rearBrakeFeSlot;
+        g_mtJob.partHaveVerifiedRear = haveRear;
+        std::memcpy(g_mtJob.partVerifiedRearDb, dbRear, 16);
+
+        bool ok = RunMainThreadJob(600u) && g_mtJob.outDynoOk && (g_previewDynoSeq != seqBefore);
+        if (ok) {
+            g_ws.previewActive    = true;
+            g_ws.previewSlotRow   = static_cast<uint8_t>(p1);
+            g_ws.previewTargetIdx = static_cast<uint8_t>(idx);
+            std::memcpy(g_ws.previewVals, g_previewDynoVals, sizeof(g_ws.previewVals));
+            g_ws.lastFastPubHash  = 0;
+            g_shm->cmdResultOk    = 1;
+            std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg),
+                          "Предпросмотр [%s] #%u рассчитан (без установки)", INSPECT_SLOT_DEFS[p1].nameUtf8, idx);
+        } else {
+            g_ws.previewActive = false;
+            g_ws.lastFastPubHash = 0;
+            std::snprintf(g_shm->cmdResultMsg, sizeof(g_shm->cmdResultMsg),
+                          "Предпросмотр [%s] #%u не удалось пересчитать", INSPECT_SLOT_DEFS[p1].nameUtf8, idx);
+        }
+        return;
     }
 }
 
@@ -3367,7 +3541,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             }
             if (!baseHash.empty()) { g_ws.activeBaseHash = baseHash; g_ws.activeCanonHash = canonHash; g_ws.activeVarHash = varHash; }
             g_ws.activeMode = hasCareerCtx ? careerCtx.carMode : localSnap.carMode;
-            g_ws.pinnedBpAddr = 0; g_ws.activeBpAddr = 0;
+            g_ws.pinnedBpAddr = 0; g_ws.activeBpAddr = 0; g_ws.previewActive = false;
             g_ws.curBounds.clear(); g_ws.hasLiveBounds = false; g_ws.lastBoundsTdPtr = 0; g_ws.curPartsSig.clear();
             g_ws.tuningMapSeqAtCarSwitch = g_tuningMapSeq;
             AcquireSRWLockExclusive(&g_stateLock);
@@ -3742,6 +3916,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         mixU32((uint32_t)g_ws.bpPool.size()); mixU32(asBase);
         mixU32(g_ws.garageCarCount); mixU32((uint32_t)g_ws.selectedGarageIdx);
         mixU32(g_ws.manualGarageLock ? 1u : 0u); mixU32(g_ws.activeMode);
+        mixU32(g_ws.previewActive ? (1u | ((uint32_t)g_ws.previewSlotRow << 8) | ((uint32_t)g_ws.previewTargetIdx << 16)) : 0u);
         for (int i = 0; i < NUM_SLIDERS; ++i) {
             uint32_t vb = 0, nb = 0, xb = 0;
             std::memcpy(&vb, &outSliders[i].value, 4);
@@ -3850,6 +4025,12 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         g_shm->manualGarageLock  = g_ws.manualGarageLock ? 1u : 0u;
         if (g_ws.garageCarCount > 0) {
             std::memcpy(g_shm->garageCars, g_ws.garageCars, g_ws.garageCarCount * sizeof(ShmGarageCarItem));
+        }
+        g_shm->previewActive    = g_ws.previewActive ? 1u : 0u;
+        g_shm->previewSlotRow   = g_ws.previewSlotRow;
+        g_shm->previewTargetIdx = g_ws.previewTargetIdx;
+        if (g_ws.previewActive) {
+            std::memcpy(g_shm->previewVals, g_ws.previewVals, sizeof(g_shm->previewVals));
         }
         std::atomic_thread_fence(std::memory_order_release);
         g_shm->fastSeq = g_shm->fastSeq + 1;

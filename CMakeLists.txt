@@ -21,7 +21,7 @@ add_executable(statsEdps WIN32
     common/version.rc
 )
 target_include_directories(statsEdps PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common)
-target_link_libraries(statsEdps PRIVATE user32 gdi32 comdlg32 advapi32)
+target_link_libraries(statsEdps PRIVATE user32 gdi32 comdlg32 advapi32 shell32 ole32)
 
 if(MSVC)
     target_compile_options(statsEdps_hooks PRIVATE /W3 /O2 /utf-8)

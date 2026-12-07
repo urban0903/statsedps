@@ -119,6 +119,10 @@ enum BtnId {
     BTN_GARAGE_PREV,
     BTN_GARAGE_NEXT,
     BTN_GARAGE_AUTO,
+    BTN_PREVIEW_CLEAR,
+    BTN_SPLINE_PREV,
+    BTN_SPLINE_NEXT,
+    BTN_SPLINE_DIR,
 };
 
 struct ModeMeta {
@@ -218,6 +222,7 @@ struct AppState {
     int scrollSame = 0;
     int scrollDiff = 0;
     int scrollInstallList = 0;
+    int selectedSplineIdx = 0;
     uint64_t lastDetailStateHash = 0;
 
     // Tab 1: Baseline sliders (for change highlight & revert) + active Autosculpt tab
@@ -745,8 +750,17 @@ static void PaintParamTable(HDC hdc) {
     int x0 = 8, y0 = 98, W = WIN_W - 16, H = 351;
     DrawBox(hdc, x0, y0, x0 + W, y0 + H, Col::BG, Col::BORDER);
 
+    bool hasCur   = g_app.bridge.isConnected() && g_app.shmCopy.hasValidSnap != 0;
+    bool isPrev   = hasCur && (g_app.shmCopy.previewActive != 0);
     const int colW[5] = { 78, 270, 165, 165, W - (78 + 270 + 165 + 165) };
-    const char* colT[5] = { "Обозн.", "Название параметра", "Изначально (СТОК)", "Текущее", "Разница (Δ)" };
+    char prevHdr[48];
+    std::snprintf(prevHdr, sizeof(prevHdr), "Предпросмотр (#%u)", (unsigned)g_app.shmCopy.previewTargetIdx);
+    const char* colT[5] = {
+        "Обозн.", "Название параметра",
+        isPrev ? "Текущее авто" : "Изначально (СТОК)",
+        isPrev ? prevHdr : "Текущее",
+        isPrev ? "Δ Предпросмотра" : "Разница (Δ)"
+    };
     int xP[6] = { x0 };
     for (int i = 0; i < 5; ++i) xP[i + 1] = xP[i] + colW[i];
 
@@ -754,23 +768,27 @@ static void PaintParamTable(HDC hdc) {
     FillRectCol(hdc, x0 + 1, y0 + 1, x0 + W - 1, y0 + hdrH, Col::HEADER_BG);
     DrawLine(hdc, x0, y0 + hdrH - 1, x0 + W, y0 + hdrH - 1, Col::BORDER);
     for (int i = 0; i < 5; ++i) {
-        DrawTextUtf8(hdc, xP[i] + 6, y0 + 4, colT[i], g_app.fnt9B, Col::TITLE);
+        COLORREF hCol = (isPrev && i >= 3) ? Col::SLIDER_ACC : Col::TITLE;
+        DrawTextUtf8(hdc, xP[i] + 6, y0 + 4, colT[i], g_app.fnt9B, hCol);
         if (i > 0) DrawLine(hdc, xP[i], y0, xP[i], y0 + hdrH, Col::BORDER);
     }
 
-    bool hasCur = g_app.bridge.isConnected() && g_app.shmCopy.hasValidSnap != 0;
-    const float* curV = hasCur ? g_app.shmCopy.curVals : nullptr;
+    const float* curV = hasCur ? (isPrev ? g_app.shmCopy.previewVals : g_app.shmCopy.curVals) : nullptr;
     auto mm = GetModeMeta(g_app.shmCopy.carMode);
 
     const float* initV = nullptr;
     bool exactStockMode = false;
     if (hasCur) {
-        if (g_app.useStockDB) {
-            auto* sv = g_app.dbs.getStockValsForMode(g_app.shmCopy.baseHash, mm.key, exactStockMode);
-            if (sv) initV = sv->data();
+        if (isPrev) {
+            initV = g_app.shmCopy.curVals;
+        } else {
+            if (g_app.useStockDB) {
+                auto* sv = g_app.dbs.getStockValsForMode(g_app.shmCopy.baseHash, mm.key, exactStockMode);
+                if (sv) initV = sv->data();
+            }
+            if (!initV && g_app.hasTempInit) initV = g_app.tempInitVals.data();
+            if (!initV) initV = curV;
         }
-        if (!initV && g_app.hasTempInit) initV = g_app.tempInitVals.data();
-        if (!initV) initV = curV;
     }
 
     int y = y0 + hdrH;
@@ -1088,8 +1106,14 @@ static void PaintTabEdit(HDC hdc, int x0, int y0, int W, int H) {
     std::snprintf(sufH, sizeof(sufH), "  |  phys=%s  |  brand=%s",
                   sel.hasPhys ? sel.physHex.c_str() : "—",
                   !sel.brandHash.empty() ? sel.brandHash.c_str() : "—");
-    DrawStageBrandText(hdc, x0 + 18, yBar + 6, preH, sel.brandName, sufH, sel.isRawBrand, true, Col::NUM, x0 + W - 216);
+    bool isPrevOn = (g_app.shmCopy.previewActive != 0);
+    int textRightX = isPrevOn ? (x0 + W - 310) : (x0 + W - 216);
+    DrawStageBrandText(hdc, x0 + 18, yBar + 6, preH, sel.brandName, sufH, sel.isRawBrand, true, Col::NUM, textRightX);
 
+    if (isPrevOn) {
+        DrawButton(hdc, BTN_PREVIEW_CLEAR, x0 + W - 304, yBar + 2, x0 + W - 214, yBar + barH - 2,
+                   "× Предпросмотр", Col::SLIDER_ACC, Col::SLIDER_ACC, g_app.fnt7B);
+    }
     DrawButton(hdc, BTN_PART_INSTALL, x0 + W - 208, yBar + 2, x0 + W - 15, yBar + barH - 2,
                inRace ? "Недоступно в заезде" : (isChanged ? "Установить выбранную деталь" : "Переустановить текущую"),
                canInst ? (isChanged ? Col::SLIDER_POS : Col::NUM) : Col::DIM,
@@ -1155,120 +1179,168 @@ static void PaintTabEdit(HDC hdc, int x0, int y0, int W, int H) {
     }
 }
 
-static void PaintTabFormulas(HDC hdc, int x0, int y0, int W, int /*H*/) {
-    bool has = g_app.bridge.isConnected() && g_app.shmCopy.hasValidSnap != 0;
+static void PaintTabFormulas(HDC hdc, int x0, int y0, int W, int H) {
+    bool has    = g_app.bridge.isConnected() && g_app.shmCopy.hasValidSnap != 0;
+    bool isPrev = has && (g_app.shmCopy.previewActive != 0);
     const float* c = g_app.shmCopy.curVals;
+    const float* p = g_app.shmCopy.previewVals;
     uint32_t rawMode = g_app.shmCopy.carMode;
     auto mm = GetModeMeta(rawMode);
 
-    auto f6 = [](float v) { return FmtFloat(v, "%.6f"); };
-    auto f4 = [](float v) { return FmtFloat(v, "%.4f"); };
-    auto f2 = [](float v) { return FmtFloat(v, "%.2f"); };
-    auto f1 = [](float v) { return FmtFloat(v, "%.1f"); };
+    auto fmtTime = [](float sec) -> std::string {
+        if (sec <= 0.0f) return "—";
+        int mins = static_cast<int>(sec) / 60;
+        float rem = sec - mins * 60.0f;
+        char b[48];
+        if (mins > 0) std::snprintf(b, sizeof(b), "%d:%05.2f  (%.2f с)", mins, rem, sec);
+        else          std::snprintf(b, sizeof(b), "%.2f с", sec);
+        return b;
+    };
 
-    std::string boostStr = "TORQUE_BOOST";
-    if (has && c[2] > 1e-6f) {
-        float b = (c[1] / c[2]) - 1.0f;
-        boostStr = (std::fabs(b) < 1e-4f) ? "0" : FmtFloat(b, "%.3f");
-    }
+    // 1. Верхняя полоса выбора трассы из базы сплайнов
+    int barY = y0 + 6, barH = 28;
+    DrawBox(hdc, x0 + 12, barY, x0 + W - 12, barY + barH, Col::HEADER_BG, Col::BORDER);
+    const auto& tracks = g_app.dbs.splineDB.tracks;
+    int nTr = static_cast<int>(tracks.size());
+    if (nTr > 0) g_app.selectedSplineIdx = std::max(0, std::min(g_app.selectedSplineIdx, nTr - 1));
 
-    DrawFormula(hdc, x0 + 12, y0 + 25, { FTok::B("Рекомендуемое время:") });
-    std::vector<FTok> numMain = (rawMode == 2)
-        ? std::vector<FTok>{ FTok::N("2.0"), FTok::T(" · "), FTok::V("k", "car") }
-        : std::vector<FTok>{ FTok::V("k", "track"), FTok::T(" · "), FTok::V("k", "car") };
-    DrawFormula(hdc, x0 + 180, y0 + 25, {
-        FTok::V("T"), FTok::T(" = "), FTok::V("t", "base"), FTok::T(" − "),
-        FTok::F(numMain, { FTok::N("100") })
-    }, true);
+    DrawTextUtf8(hdc, x0 + 18, barY + 7, "Трасса (сплайн):", g_app.fnt8B, Col::DIM);
+    DrawButton(hdc, BTN_SPLINE_PREV, x0 + 124, barY + 3, x0 + 148, barY + barH - 3, "◄", Col::BORDER, nTr > 1 ? Col::TEXT : Col::DIM, g_app.fnt7B);
+    DrawButton(hdc, BTN_SPLINE_NEXT, x0 + 151, barY + 3, x0 + 175, barY + barH - 3, "►", Col::BORDER, nTr > 1 ? Col::TEXT : Col::DIM, g_app.fnt7B);
 
-    DrawLine(hdc, x0 + 10, y0 + 52, x0 + W - 10, y0 + 52, Col::GRID);
-
-    DrawFormula(hdc, x0 + 12, y0 + 66, {
-        FTok::V("t", "base"), FTok::T(" = Sim("), FTok::V("S", "track"), FTok::T("; "), FTok::N("2.25"), FTok::T("; "),
-        has ? FTok::N(f6(c[1])) : FTok::V("P", "2"), FTok::T("; "),
-        has ? FTok::N(f6(c[2])) : FTok::V("P", "3"), FTok::T("; "),
-        has ? FTok::N(f6(c[3])) : FTok::V("P", "4"), FTok::T("; "),
-        has ? FTok::N(f6(c[4])) : FTok::V("P", "5"), FTok::T("; "),
-        has ? FTok::N(f6(c[5])) : FTok::V("P", "6"), FTok::T("; "),
-        has ? FTok::N(f6(c[6])) : FTok::V("P", "7"), FTok::T(")")
-    });
-
-    if (rawMode == 0) {
-        int xa = DrawFormula(hdc, x0 + 12, y0 + 114, { FTok::V("k", "track"), FTok::T(" = ") });
-        DrawLeftBrace(hdc, xa + 2, y0 + 80, y0 + 148);
-        DrawFormula(hdc, xa + 14, y0 + 95, {
-            FTok::N("25"), FTok::T(" + "), FTok::N("4"), FTok::T(" · "),
-            FTok::F({ FTok::S("Dist", "engine") }, { FTok::N("1000") }),
-            FTok::T(",   "), FTok::D("Grip, Sector Shootout")
-        });
-        DrawFormula(hdc, xa + 14, y0 + 134, {
-            FTok::F({ FTok::N("25"), FTok::T(" + "), FTok::N("4"), FTok::T(" · ("), FTok::S("Dist", "engine"), FTok::T(" / "), FTok::N("1000"), FTok::T(")") }, { FTok::V("L") }),
-            FTok::T(",   "), FTok::D("Time Attack (L — круги)")
-        });
-    } else if (rawMode == 3) {
-        DrawFormula(hdc, x0 + 12, y0 + 114, {
-            FTok::V("k", "track"), FTok::T(" = "), FTok::N("25"), FTok::T(" + "), FTok::N("4"), FTok::T(" · "),
-            FTok::F({ FTok::S("Dist", "engine") }, { FTok::N("1000") }),
-            FTok::T("   "), FTok::D("(Speed Challenge, Top Speed Run)")
-        });
-    } else if (rawMode == 2) {
-        DrawFormula(hdc, x0 + 12, y0 + 114, { FTok::V("k", "track"), FTok::T(" = "), FTok::N("2.0"), FTok::T("   "), FTok::D("(Drag)") });
+    char trTitle[192];
+    if (nTr > 0) {
+        const auto& tr = tracks[g_app.selectedSplineIdx];
+        std::snprintf(trTitle, sizeof(trTitle), "%s  [%s | %d кр. | %.2f км]   (%d/%d)",
+                      tr.trackName.c_str(), tr.modeLabel(), tr.laps, tr.distEngineM / 1000.0f,
+                      g_app.selectedSplineIdx + 1, nTr);
     } else {
-        DrawFormula(hdc, x0 + 12, y0 + 114, { FTok::V("k", "track"), FTok::T(" = —   "), FTok::D("(в режиме ДРИФТ T не применяется — расчёт по очкам)") });
+        std::snprintf(trTitle, sizeof(trTitle), "База сплайнов пуста — положи db_*.txt в папку splines\\");
+    }
+    DrawClippedUtf8(hdc, x0 + 184, barY + 5, x0 + W - 172, barY + barH - 4, trTitle, g_app.fnt9B, nTr > 0 ? Col::NUM : Col::SLIDER_ACC);
+    DrawButton(hdc, BTN_SPLINE_DIR, x0 + W - 166, barY + 3, x0 + W - 16, barY + barH - 3, "Папка splines...", Col::BORDER, Col::TEXT, g_app.fnt8B);
+
+    // 2. Две основные карточки: Слева — Рекомендуемое время по сплайну, Справа — Физические инварианты P1..P7
+    int cardY = barY + barH + 8;
+    int cardEndY = y0 + H - 40;
+    int midX = x0 + (W * 54) / 100;
+
+    // --- ЛЕВАЯ КАРТОЧКА: Рекомендуемое время T_rec ---
+    DrawBox(hdc, x0 + 12, cardY, midX - 5, cardEndY, Col::BG, Col::BORDER);
+    DrawBox(hdc, x0 + 12, cardY, midX - 5, cardY + 22, Col::ROW_B, Col::BORDER);
+    DrawTextUtf8(hdc, x0 + 20, cardY + 4, "РЕКОМЕНДУЕМОЕ ВРЕМЯ ПО СПЛАЙНУ ТРАССЫ", g_app.fnt8B, Col::SLIDER_POS);
+
+    SplineSimResult simCur, simPrev;
+    if (has && nTr > 0) {
+        const auto& tr = tracks[g_app.selectedSplineIdx];
+        simCur = tr.simulate(c, rawMode);
+        if (isPrev) simPrev = tr.simulate(p, rawMode);
     }
 
-    int xK = DrawFormula(hdc, x0 + 12, y0 + 174, rawMode == 0
-        ? std::vector<FTok>{ FTok::V("k", "car"), FTok::T(" = "), FTok::N("−80"), FTok::T(" − "), FTok::N("20"), FTok::T(" · Ratio") }
-        : std::vector<FTok>{ FTok::V("k", "car"), FTok::T(" = "), FTok::V("k", "min"), FTok::T(" + Ratio · ("), FTok::V("k", "max"), FTok::T(" − "), FTok::V("k", "min"), FTok::T(")") });
+    int yL = cardY + 30;
+    if (nTr == 0) {
+        DrawTextUtf8(hdc, x0 + 22, yL,      "Файлы сплайнов (*.txt) не найдены.", g_app.fnt9B, Col::TEXT);
+        DrawTextUtf8(hdc, x0 + 22, yL + 22, "1. Создай папку splines рядом с statsEdps.exe и скопируй туда", g_app.fnt8, Col::DIM);
+        DrawTextUtf8(hdc, x0 + 22, yL + 38, "   файлы db_*.txt / GRIP_cfg*.txt / SPEED_cfg*.txt.", g_app.fnt8, Col::DIM);
+        DrawTextUtf8(hdc, x0 + 22, yL + 58, "2. Либо нажми кнопку [Папка splines...] сверху и укажи папку.", g_app.fnt8, Col::DIM);
+    } else if (!has || !simCur.valid) {
+        DrawTextUtf8(hdc, x0 + 22, yL, "Подключи игру и выбери автомобиль — расчёт появится мгновенно.", g_app.fnt8, Col::DIM);
+    } else {
+        auto kvRow = [&](int y, const char* lbl, const std::string& val, COLORREF vCol, bool bold = false) {
+            DrawTextUtf8(hdc, x0 + 22, y, lbl, bold ? g_app.fnt9B : g_app.fnt8, Col::DIM);
+            DrawTextUtf8(hdc, x0 + 188, y, val, bold ? g_app.fnt9B : g_app.fnt8B, vCol);
+        };
 
-    DrawFormula(hdc, std::max(xK + 22, x0 + 305), y0 + 174, {
-        FTok::T("Ratio = "),
-        FTok::F({ has ? FTok::N(f6(c[mm.vIdx])) : FTok::V("V"), FTok::T(" − "), FTok::V("V", "min") },
-                { FTok::V("V", "max"), FTok::T(" − "), FTok::V("V", "min") }),
-        FTok::D("  [0..1]")
-    });
+        DrawBox(hdc, x0 + 18, yL, midX - 11, yL + 32, Col::ROW_A, Col::SLIDER_POS);
+        DrawTextUtf8(hdc, x0 + 26, yL + 8, "Текущее авто (T_rec):", g_app.fnt9B, Col::TEXT);
+        DrawTextUtf8(hdc, x0 + 188, yL + 7, fmtTime(simCur.tRec), g_app.fnt10, Col::SLIDER_POS);
+        yL += 40;
 
-    DrawLine(hdc, x0 + 10, y0 + 200, x0 + W - 10, y0 + 200, Col::GRID);
+        kvRow(yL, "Базовое время (t_base):", fmtTime(simCur.tBase), Col::NUM); yL += 20;
+        kvRow(yL, "1-й круг (с места):", fmtTime(simCur.tLap1), Col::TEXT); yL += 18;
+        if (simCur.tFlying > 0.01f) {
+            kvRow(yL, "Ходовой круг (flying):", fmtTime(simCur.tFlying), Col::TEXT); yL += 18;
+        }
+        char kBuf[96];
+        std::snprintf(kBuf, sizeof(kBuf), "k_track = %.2f   |   k_car = %.2f (Ratio %.3f)", simCur.kTrack, simCur.kCar, simCur.ratio);
+        DrawTextUtf8(hdc, x0 + 22, yL + 2, kBuf, g_app.fnt8, Col::DIM);
+        yL += 26;
 
-    DrawFormula(hdc, x0 + 12, y0 + 216, {
-        FTok::V("P", "2"), FTok::T(" = "), has ? FTok::N(f6(c[2])) : FTok::V("P", "3"),
-        FTok::T(" · ("), FTok::N("1"), FTok::T(" + "), has ? FTok::N(boostStr) : FTok::T("TORQUE_BOOST"),
-        FTok::T(") = "), has ? FTok::N(f6(c[1])) : FTok::V("P", "2")
-    });
+        // Блок предпросмотра не установленной детали
+        DrawLine(hdc, x0 + 18, yL, midX - 11, yL, Col::GRID);
+        yL += 10;
+        if (isPrev && simPrev.valid) {
+            float dtRec  = simPrev.tRec  - simCur.tRec;
+            float dtBase = simPrev.tBase - simCur.tBase;
+            COLORREF dCol = (dtRec < -0.005f) ? Col::SLIDER_POS : ((dtRec > 0.005f) ? Col::SLIDER_NEG : Col::DIM);
+            DrawBox(hdc, x0 + 18, yL, midX - 11, yL + 66, Col::ROW_SEL, Col::SLIDER_ACC);
+            char pHdr[96];
+            std::snprintf(pHdr, sizeof(pHdr), "Предпросмотр детали [%s #%u] (без установки):",
+                          INSPECT_SLOT_DEFS[std::min<int>(g_app.shmCopy.previewSlotRow, NUM_INSPECT_SLOTS - 1)].nameUtf8,
+                          (unsigned)g_app.shmCopy.previewTargetIdx);
+            DrawTextUtf8(hdc, x0 + 26, yL + 5, pHdr, g_app.fnt8B, Col::SLIDER_ACC);
+            char dRecBuf[96], dBaseBuf[96];
+            std::snprintf(dRecBuf,  sizeof(dRecBuf),  "T_rec:  %s   (%+.2f с)", fmtTime(simPrev.tRec).c_str(), dtRec);
+            std::snprintf(dBaseBuf, sizeof(dBaseBuf), "t_base: %s   (%+.2f с)", fmtTime(simPrev.tBase).c_str(), dtBase);
+            DrawTextUtf8(hdc, x0 + 26, yL + 24, dRecBuf,  g_app.fnt9B, dCol);
+            DrawTextUtf8(hdc, x0 + 26, yL + 44, dBaseBuf, g_app.fnt8,  Col::TEXT);
+        } else {
+            DrawTextUtf8(hdc, x0 + 22, yL + 4, "Предпросмотр детали: кликни по любой детали в «Редактировании»", g_app.fnt8, Col::DIM);
+            DrawTextUtf8(hdc, x0 + 22, yL + 20, "чтобы увидеть ΔT_rec здесь ещё ДО установки детали в игру.", g_app.fnt8, Col::DIM);
+        }
+    }
 
-    DrawFormula(hdc, x0 + 12, y0 + 248, {
-        FTok::V("P", "3"), FTok::T(" = "),
-        FTok::F({ FTok::T("("), has ? FTok::N(f2(c[13])) : FTok::V("T", "peak"), FTok::T(" · "), FTok::N("1.3558"),
-                  FTok::T(") · ("), has ? FTok::N(f1(c[14])) : FTok::S("RPM", "peak"), FTok::T(" · "), FTok::N("0.104719758"), FTok::T(") · "), FTok::N("0.8") },
-                { has ? FTok::N(f2(c[12])) : FTok::T("MASS") }),
-        FTok::T(" = "), has ? FTok::N(f6(c[2])) : FTok::V("P", "3")
-    });
+    // --- ПРАВАЯ КАРТОЧКА: Физические инварианты P1..P7 и V_top ---
+    DrawBox(hdc, midX + 5, cardY, x0 + W - 12, cardEndY, Col::BG, Col::BORDER);
+    DrawBox(hdc, midX + 5, cardY, x0 + W - 12, cardY + 22, Col::ROW_B, Col::BORDER);
+    DrawTextUtf8(hdc, midX + 13, cardY + 4, "ФИЗИЧЕСКИЕ ИНВАРИАНТЫ ДВИЖКА (P1–P7)", g_app.fnt8B, Col::NUM);
 
-    int xP4 = DrawFormula(hdc, x0 + 12, y0 + 282, {
-        FTok::V("P", "4"), FTok::T(" = "), FTok::N("0.51"), FTok::T(" · "),
-        has ? FTok::N(f6(c[3] / 0.51f)) : FTok::V("F", "x"), FTok::T(" = "),
-        has ? FTok::N(f6(c[3])) : FTok::V("P", "4"), FTok::T(",")
-    });
-    DrawFormula(hdc, std::max(xP4 + 26, x0 + 310), y0 + 282, {
-        FTok::V("P", "5"), FTok::T(" = "), FTok::N("0.76"), FTok::T(" · "),
-        has ? FTok::N(f6(c[3] / 0.51f)) : FTok::V("F", "x"), FTok::T(" = "),
-        has ? FTok::N(f6(c[4])) : FTok::V("P", "5")
-    });
+    int yR = cardY + 30;
+    auto invRow = [&](const char* name, float curVal, float prevVal, const char* fmt, const char* unit) {
+        DrawTextUtf8(hdc, midX + 14, yR, name, g_app.fnt8, Col::DIM);
+        if (!has) {
+            DrawTextUtf8(hdc, midX + 178, yR, "—", g_app.fnt8, Col::DIM);
+        } else {
+            char b1[48];
+            std::snprintf(b1, sizeof(b1), fmt, curVal);
+            std::string s1 = std::string(b1) + unit;
+            DrawTextUtf8(hdc, midX + 178, yR, s1, g_app.fnt8B, Col::TEXT);
+            if (isPrev) {
+                float d = prevVal - curVal;
+                if (std::fabs(d) > 1e-6f) {
+                    char bd[48];
+                    std::snprintf(bd, sizeof(bd), "(%+.4f)", d);
+                    DrawTextUtf8(hdc, midX + 286, yR, bd, g_app.fnt8B, d > 0 ? Col::SLIDER_POS : Col::SLIDER_NEG);
+                }
+            }
+        }
+        yR += 21;
+    };
 
-    int xP6 = DrawFormula(hdc, x0 + 12, y0 + 318, {
-        FTok::V("P", "6"), FTok::T(" = "),
-        FTok::F({ has ? FTok::N(f4(c[5] * c[12])) : FTok::S("AeroDownforce", "[+0x284]") },
-                { has ? FTok::N(f2(c[12])) : FTok::T("MASS") }),
-        FTok::T(" = "), has ? FTok::N(f6(c[5])) : FTok::V("P", "6"), FTok::T(",")
-    });
-    DrawFormula(hdc, std::max(xP6 + 26, x0 + 310), y0 + 318, {
-        FTok::V("P", "7"), FTok::T(" = "),
-        FTok::F({ has ? FTok::N(f4(c[6] * c[12])) : FTok::S("AeroDrag", "[+0x268]") },
-                { has ? FTok::N(f2(c[12])) : FTok::T("MASS") }),
-        FTok::T(" = "), has ? FTok::N(f6(c[6])) : FTok::V("P", "7")
+    float vTopCur  = (has && c[6] > 1e-7f) ? (std::cbrt(std::max(0.0f, c[2]) / c[6]) * 3.6f) : 0.0f;
+    float vTopPrev = (isPrev && p[6] > 1e-7f) ? (std::cbrt(std::max(0.0f, p[2]) / p[6]) * 3.6f) : 0.0f;
+    float boostCur  = (has && c[2] > 1e-6f) ? ((c[1] / c[2]) - 1.0f) : 0.0f;
+    float boostPrev = (isPrev && p[2] > 1e-6f) ? ((p[1] / p[2]) - 1.0f) : 0.0f;
+
+    invRow("P2 (мощн./масса +NOS):", has ? c[1] : 0.0f, isPrev ? p[1] : 0.0f, "%.3f", " Вт/кг");
+    invRow("P3 (баз. мощн./масса):", has ? c[2] : 0.0f, isPrev ? p[2] : 0.0f, "%.3f", " Вт/кг");
+    invRow("P4 (попер. сцепление):", has ? c[3] : 0.0f, isPrev ? p[3] : 0.0f, "%.4f", "");
+    invRow("P5 (прод. сцепление):",  has ? c[4] : 0.0f, isPrev ? p[4] : 0.0f, "%.4f", "");
+    invRow("P6 (прижим / масса):",   has ? c[5] : 0.0f, isPrev ? p[5] : 0.0f, "%.6f", "");
+    invRow("P7 (драг / масса):",     has ? c[6] : 0.0f, isPrev ? p[6] : 0.0f, "%.6f", "");
+    invRow("Рейтинг авто (V):",      has ? c[mm.vIdx] : 0.0f, isPrev ? p[mm.vIdx] : 0.0f, "%.1f", "");
+    invRow("TORQUE_BOOST (NOS):",    boostCur, boostPrev, "%.3f", "");
+    invRow("Расч. V_top (P3/P7):",   vTopCur, vTopPrev, "%.1f", " км/ч");
+
+    // 3. Нижняя строка: формула итогового расчёта
+    int fY = cardEndY + 10;
+    DrawFormula(hdc, x0 + 14, fY, {
+        FTok::B("Формула:  "),
+        FTok::V("T", "rec"), FTok::T(" = "), FTok::V("t", "base"), FTok::T(" − ("),
+        FTok::V("k", "track"), FTok::T(" · "), FTok::V("k", "car"), FTok::T(") / "), FTok::N("100"),
+        FTok::D("    |    Модель: 1D QSS (круг трения, P1=2.25, P3..P7)")
     });
 }
-
 static void PaintBottomPanel(HDC hdc) {
     int x0 = 8, y0 = 455, W = WIN_W - 16, H = WIN_H - y0 - 8;
     int tabH = 26;
@@ -1679,6 +1751,47 @@ static void HandleButtonClick(int id) {
             }
             break;
         }
+        case BTN_PREVIEW_CLEAR: {
+            std::string msg; bool ok = false;
+            g_app.bridge.sendCommand(CMD_PREVIEW_PART, 0u, 0xFFFFFFFFu, 0.0f, true, &msg, &ok);
+            g_app.browseIdx = -1;
+            g_app.rebuildDetailRows();
+            break;
+        }
+        case BTN_SPLINE_PREV:
+        case BTN_SPLINE_NEXT: {
+            int nTr = static_cast<int>(g_app.dbs.splineDB.tracks.size());
+            if (nTr > 1) {
+                g_app.selectedSplineIdx = (id == BTN_SPLINE_NEXT)
+                    ? ((g_app.selectedSplineIdx + 1) % nTr)
+                    : ((g_app.selectedSplineIdx - 1 + nTr) % nTr);
+            }
+            break;
+        }
+        case BTN_SPLINE_DIR: {
+            BROWSEINFOW bi{};
+            bi.hwndOwner = g_app.hwnd;
+            bi.lpszTitle = L"Выбери папку с файлами базы сплайнов (db_*.txt)";
+            bi.ulFlags   = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+            LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+            if (pidl) {
+                wchar_t pathBuf[MAX_PATH] = {};
+                if (SHGetPathFromIDListW(pidl, pathBuf)) {
+                    g_app.dbs.splinesDir = WideToUtf8(pathBuf);
+                    int loaded = g_app.dbs.splineDB.loadFromDir(g_app.dbs.splinesDir);
+                    g_app.dbs.saveConfig();
+                    g_app.selectedSplineIdx = 0;
+                    g_app.flashOk = (loaded > 0);
+                    g_app.flashMsg = (loaded > 0)
+                        ? ("✓ Загружено трасс из сплайнов: " + std::to_string(loaded))
+                        : "✗ В выбранной папке не найдено файлов сплайнов (*.txt)";
+                    g_app.flashTick = GetTickCount();
+                    g_app.statusLine = "Статус: " + g_app.flashMsg;
+                }
+                CoTaskMemFree(pidl);
+            }
+            break;
+        }
     }
     InvalidateRect(g_app.hwnd, nullptr, FALSE);
 }
@@ -1855,6 +1968,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                             g_app.browseIdx = -1;
                             g_app.scrollInstallList = 0;
                             g_app.scrollSame = g_app.scrollDiff = 0;
+                            if (g_app.shmCopy.previewActive != 0) {
+                                g_app.bridge.sendCommand(CMD_PREVIEW_PART, 0u, 0xFFFFFFFFu, 0.0f, false);
+                            }
                             g_app.rebuildDetailRows();
                             InvalidateRect(hwnd, nullptr, FALSE);
                             return 0;
@@ -1871,6 +1987,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         if (y >= yItem && y < yItem + 20) {
                             g_app.browseIdx = k;
                             g_app.scrollSame = g_app.scrollDiff = 0;
+                            if (g_app.bridge.isConnected() && g_app.shmCopy.activeBpAddr != 0) {
+                                if ((uint32_t)k != sel.idx) {
+                                    std::string pmsg; bool pok = false;
+                                    if (g_app.bridge.sendCommand(CMD_PREVIEW_PART, (uint32_t)g_app.selectedDetailRow, (uint32_t)k, 0.0f, true, &pmsg, &pok)) {
+                                        g_app.flashOk = pok;
+                                        g_app.flashMsg = (pok ? "✓ " : "✗ ") + pmsg;
+                                        g_app.flashTick = GetTickCount();
+                                        g_app.statusLine = "Статус: " + g_app.flashMsg;
+                                    }
+                                } else if (g_app.shmCopy.previewActive != 0) {
+                                    g_app.bridge.sendCommand(CMD_PREVIEW_PART, 0u, 0xFFFFFFFFu, 0.0f, false);
+                                }
+                            }
                             g_app.rebuildDetailRows();
                             InvalidateRect(hwnd, nullptr, FALSE);
                             return 0;

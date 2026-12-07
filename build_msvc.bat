@@ -42,7 +42,7 @@ echo [3/4] Building bin\statsEdps.exe (x86)...
 cl /nologo /std:c++17 /O2 /MT /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE ^
    /I common app_exe\main_app.cpp bin\ver_exe.res ^
    /Fe:bin\statsEdps.exe /Fo:bin\ /link /NOLOGO /SUBSYSTEM:WINDOWS ^
-   user32.lib gdi32.lib comdlg32.lib advapi32.lib kernel32.lib
+   user32.lib gdi32.lib comdlg32.lib shell32.lib ole32.lib advapi32.lib kernel32.lib
 if errorlevel 1 ( echo [ERROR] EXE build failed! & pause & exit /b 1 )
 
 del /q bin\*.obj bin\*.exp bin\*.lib bin\*.res 2>nul
