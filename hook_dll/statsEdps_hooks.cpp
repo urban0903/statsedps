@@ -294,6 +294,7 @@ static volatile LONG         g_inGarageHook = 0;
 static std::atomic<uint32_t> g_hookSnapSeq{0};
 struct HookGarageSnap {
     float    cur[21];
+    float    ratingVCur;
     uint32_t chainKeys[8];
     uint32_t chainSrcs[8];
     uint32_t carMode;
@@ -815,6 +816,12 @@ extern "C" void __cdecl OnGarageMain(HookRegs* r) {
     st.cur[9]  = *reinterpret_cast<const float*>(ratingPtr + 0x154);
     st.cur[10] = *reinterpret_cast<const float*>(ratingPtr + 0x158);
     st.cur[11] = *reinterpret_cast<const float*>(ratingPtr + 0x15C);
+    {
+        // Точный V_current из 0x00689860(1): [ratingPtr + 0xC0 + esi*4]
+        static constexpr uint32_t kEsiByModeSnap[4] = { 0x24u, 0x25u, 0x26u, 0x28u };
+        uint32_t mSnap = (st.carMode <= 3u) ? st.carMode : 0u;
+        st.ratingVCur = *reinterpret_cast<const float*>(ratingPtr + 0xC0u + kEsiByModeSnap[mSnap] * 4u);
+    }
 
     st.cur[12] = *reinterpret_cast<const float*>(ratingPtr + 0x88);
     st.cur[13] = *reinterpret_cast<const float*>(ratingPtr + 0x80);
@@ -1229,6 +1236,7 @@ struct WorkerState {
     bool     hasRatingBounds  = false;
     float    ratingVMin       = 0.0f;
     float    ratingVMax       = 1.0f;
+    float    ratingVCur       = 0.0f;
     uint32_t ratingBoundsPveh = 0;
     uint32_t ratingBoundsMode = 0xFFFFFFFFu;
 
@@ -3542,6 +3550,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
             }
         }
         if (haveSnap) {
+            g_ws.ratingVCur = localSnap.ratingVCur;
             uint32_t curPveh = 0;
             if (IsValidBlueprint(g_ws.activeBpAddr)) {
                 uint32_t ct = SafeReadU32(g_ws.activeBpAddr);
@@ -4120,6 +4129,7 @@ static DWORD WINAPI WorkerThreadProc(LPVOID) {
         g_shm->hasRatingBounds = g_ws.hasRatingBounds ? 1u : 0u;
         g_shm->ratingVMin      = g_ws.ratingVMin;
         g_shm->ratingVMax      = g_ws.ratingVMax;
+        g_shm->ratingVCur      = g_ws.ratingVCur;
         std::atomic_thread_fence(std::memory_order_release);
         g_shm->fastSeq = g_shm->fastSeq + 1;
         if (g_hDataEvent) SetEvent(g_hDataEvent);

@@ -115,8 +115,9 @@ struct SplineTrackEntry {
     float dbKCar      = -100.0f;
     float dbFlying    = 0.0f;
     bool  hasTwoLaps  = false;
-    std::vector<float> ds;      // N-1 segment lengths (3D)
-    std::vector<float> kappa;   // N local curvatures (2D rx,rz)
+    std::vector<float> ds;      // N-1 segment lengths (2D rx,rz)
+    std::vector<float> kappa;   // N local curvatures (legacy)
+    std::vector<float> rx, ry, rz, camber; // Полная геометрия сплайна для 78-узлового окна nfs.exe
 
     bool isGripLike() const {
         if (category == "GRIP") return true;
@@ -133,60 +134,142 @@ struct SplineTrackEntry {
     }
 
     SplineSimResult simulate(const float vals[21], uint32_t carMode, int overrideLaps = 0, int overrideMode = -1,
-                             bool hasBounds = false, float vMin = 0.0f, float vMax = 1.0f, bool isCcxOverride = false) const {
+                             bool hasBounds = false, float vMin = 0.0f, float vMax = 1.0f, bool isCcxOverride = false,
+                             float overrideVCur = -1.0f) const {
         SplineSimResult res;
-        size_t nAll = kappa.size();
-        if (nAll < 4 || ds.size() < nAll - 1) return res;
+        size_t nAll = rx.size();
+        if (nAll < 4 || ds.size() < nAll - 1 || ry.size() < nAll || rz.size() < nAll || camber.size() < nAll) return res;
 
-        float P3 = vals[2];
-        float P4 = vals[3];
-        float P5 = vals[4];
-        float P6 = vals[5];
-        float P7 = vals[6];
+        const float P1 = 2.25f;
+        const float P3 = vals[2];
+        const float P4 = vals[3];
+        const float P5 = vals[4];
+        const float P6 = vals[5];
+        const float P7 = vals[6];
         if (P3 <= 1.0f || P4 <= 0.01f || P5 <= 0.01f) return res;
 
         const float g = 9.81f;
-        float vTop = (P7 > 1e-7f) ? std::cbrt(P3 / P7) : 150.0f;
+        const float vTop = (P7 > 1e-7f) ? std::cbrt(P3 / P7) : 150.0f;
         res.vTopKmh = vTop * 3.6f;
 
-        std::vector<float> v(nAll, vTop);
-        for (size_t i = 0; i < nAll; ++i) {
-            float den = kappa[i] - 2.0f * P6 * P4;
-            if (den > 1e-7f) {
-                float vl = std::sqrt((2.0f * g * P4) / den);
-                if (vl < v[i]) v[i] = vl;
+        // Точные физические функции движка nfs.exe:
+        // 0x00402F40 (corner_vmax), 0x00403210 (fc_grip), 0x00403070 (fwd_accel), 0x00403170 (bwd_brake)
+        auto cornerVmax = [&](float k, float sl, float cam) -> float {
+            float kEff = std::fabs(k) + P1 * k * k;
+            float cEff = (k * cam > 0.0f) ? -std::fabs(cam) : std::fabs(cam);
+            float num  = (cEff + P4) * g / std::sqrt(1.0f + sl * sl);
+            float den  = kEff * (1.0f - cEff * P4) - std::sqrt(1.0f + cEff * cEff) * P6 * (cEff + P4);
+            if (den <= 1e-7f || num <= 0.0f) return 10000.0f;
+            return std::sqrt(num / den);
+        };
+        auto fcGrip = [&](float k, float sl, float cam, float vi) -> float {
+            float kEff = std::fabs(k) + P1 * k * k;
+            float cEff = (k * cam > 0.0f) ? -std::fabs(cam) : std::fabs(cam);
+            float v2   = vi * vi;
+            float alat = kEff * v2;
+            float N    = P6 * v2 + (g / std::sqrt(1.0f + sl * sl) + alat * cEff) / std::sqrt(1.0f + cEff * cEff);
+            if (N <= 1e-6f) return 0.0f;
+            float u = alat / (P4 * N);
+            if (u >= 1.0f) return 0.0f;
+            return P5 * N * std::sqrt(1.0f - u * u);
+        };
+        auto fwdAccel = [&](float k, float sl, float cam, float vi) -> float {
+            float sinSl = sl / std::sqrt(1.0f + sl * sl);
+            float aEng  = P3 / std::max(vi, 13.8889f); // 50 км/ч (0x009FAF18)
+            float aGrip = fcGrip(k, sl, cam, vi);
+            return std::min(aEng, aGrip) - P7 * vi * vi - g * sinSl;
+        };
+        auto bwdBrake = [&](float k, float sl, float cam, float vi) -> float {
+            float sinSl = sl / std::sqrt(1.0f + sl * sl);
+            float aGrip = fcGrip(k, sl, cam, vi);
+            return aGrip + P7 * vi * vi + g * sinSl;
+        };
+
+        // 78-узловое скользящее окно с шагом 8 узлов (0x00426420 + 0x00427F90)
+        constexpr size_t W = 78;
+        constexpr size_t STEP = 8;
+        std::vector<float> v(nAll, 0.0f);
+        float kRaw[W + 2], sRaw[W + 2], kWin[W], sWin[W], vWin[W];
+
+        float vCur = 0.0f;
+        size_t start = 0;
+        while (start + 1 < nAll) {
+            size_t m = std::min(W, nAll - start);
+            if (m < 2) break;
+
+            for (size_t j = 0; j < m + 2; ++j) { kRaw[j] = 0.0f; sRaw[j] = 0.0f; }
+
+            float ax, az;
+            if (start > 0) {
+                ax = 3.0f * (rx[start] - rx[start - 1]);
+                az = 3.0f * (rz[start] - rz[start - 1]);
+            } else {
+                ax = 3.0f * (rx[1] - rx[0]);
+                az = 3.0f * (rz[1] - rz[0]);
             }
-        }
+            float bx0 = rx[start + 1] - rx[start], bz0 = rz[start + 1] - rz[start];
+            float cx0 = ax + bx0, cz0 = az + bz0;
+            float den0 = std::hypot(ax, az) * std::hypot(bx0, bz0) * std::hypot(cx0, cz0);
+            if (den0 > 1e-6f) kRaw[1] = (ax * bz0 - az * bx0) / den0;
+            sRaw[1] = (ry[start + 1] - ry[start]) / ds[start];
 
-        // Forward acceleration pass with friction circle
-        v[0] = 0.0f;
-        for (size_t i = 0; i + 1 < nAll; ++i) {
-            float vi = v[i];
-            float v2 = vi * vi;
-            float alatMax = 2.0f * (g + P6 * v2) * P4;
-            float alat    = kappa[i] * v2;
-            float u = (alatMax > 1e-5f) ? std::min(1.0f, alat / alatMax) : 1.0f;
-            float fc = std::sqrt(std::max(0.0f, 1.0f - u * u));
-            float aGrip = (g + P6 * v2) * P5 * fc;
-            float aEng  = P3 / std::max(vi, 1.0f);
-            float aAcc  = std::min(aEng, aGrip) - P7 * v2;
-            float vn2   = v2 + 2.0f * aAcc * ds[i];
-            float vn    = (vn2 > 0.0f) ? std::sqrt(vn2) : 0.0f;
-            if (vn < v[i + 1]) v[i + 1] = vn;
-        }
+            for (size_t j = 1; j + 1 < m; ++j) {
+                size_t gi = start + j;
+                float a1x = rx[gi] - rx[gi - 1],     a1z = rz[gi] - rz[gi - 1];
+                float b1x = rx[gi + 1] - rx[gi],     b1z = rz[gi + 1] - rz[gi];
+                float c1x = rx[gi + 1] - rx[gi - 1], c1z = rz[gi + 1] - rz[gi - 1];
+                float den = std::hypot(a1x, a1z) * std::hypot(b1x, b1z) * std::hypot(c1x, c1z);
+                if (den > 1e-6f) kRaw[j + 1] = (a1x * b1z - a1z * b1x) / den;
+                sRaw[j + 1] = (ry[gi + 1] - ry[gi]) / ds[gi];
+            }
 
-        // Backward braking pass with friction circle
-        for (size_t i = nAll - 1; i > 0; --i) {
-            float vn = v[i];
-            float v2 = vn * vn;
-            float alatMax = 2.0f * (g + P6 * v2) * P4;
-            float alat    = kappa[i] * v2;
-            float u = (alatMax > 1e-5f) ? std::min(1.0f, alat / alatMax) : 1.0f;
-            float fc = std::sqrt(std::max(0.0f, 1.0f - u * u));
-            float aBrk = (g + P6 * v2) * P5 * fc + P7 * v2;
-            float vp2  = v2 + 2.0f * aBrk * ds[i - 1];
-            float vp   = (vp2 > 0.0f) ? std::sqrt(vp2) : 0.0f;
-            if (vp < v[i - 1]) v[i - 1] = vp;
+            // Демпфирование первых двух узлов окна (0x004282C9..0x004282F8)
+            kRaw[1] *= 0.25f;
+            if (m >= 2) kRaw[2] *= 0.5f;
+
+            // 3-точечное сглаживание (0x004282FE..0x00428343)
+            for (size_t j = 0; j < m; ++j) {
+                kWin[j] = (kRaw[j] + kRaw[j + 1] + kRaw[j + 2]) * (1.0f / 3.0f);
+                sWin[j] = (sRaw[j] + sRaw[j + 1] + sRaw[j + 2]) * (1.0f / 3.0f);
+                float vl = cornerVmax(kWin[j], sWin[j], camber[start + j]);
+                vWin[j] = std::min(vTop, vl);
+            }
+
+            // Прямой проход (разгон)
+            vWin[0] = vCur;
+            for (size_t j = 0; j + 1 < m; ++j) {
+                float a   = fwdAccel(kWin[j], sWin[j], camber[start + j], vWin[j]);
+                float vn2 = vWin[j] * vWin[j] + 2.0f * a * ds[start + j];
+                float vn  = (vn2 > 0.0f) ? std::sqrt(vn2) : 0.0f;
+                if (vn < vWin[j + 1]) vWin[j + 1] = vn;
+            }
+
+            // Обратный проход (торможение, 3 итерации метода трапеций как в 0x004269E5)
+            for (size_t j = m - 1; j > 0; --j) {
+                size_t idx = j - 1;
+                if (vWin[idx] <= vWin[idx + 1]) continue;
+                float vn = vWin[idx + 1];
+                float vp = vn;
+                float dSeg = ds[start + idx];
+                for (int it = 0; it < 3; ++it) {
+                    float a1 = bwdBrake(kWin[idx], sWin[idx], camber[start + idx], vp);
+                    float ve2 = vn * vn + 2.0f * a1 * dSeg;
+                    float vEst = (ve2 > 0.0f) ? std::sqrt(ve2) : 0.0f;
+                    float a2 = bwdBrake(kWin[idx], sWin[idx], camber[start + idx], vEst);
+                    float vp2 = vn * vn + (a1 + a2) * dSeg;
+                    vp = (vp2 > 0.0f) ? std::sqrt(vp2) : 0.0f;
+                }
+                if (vp < vWin[idx]) vWin[idx] = vp;
+            }
+
+            size_t commit = std::min(STEP, m - 1);
+            for (size_t j = 0; j < commit; ++j) v[start + j] = vWin[j];
+            if (start + commit >= nAll - 1) {
+                v[nAll - 1] = vWin[m - 1];
+                break;
+            }
+            vCur = vWin[commit];
+            start += commit;
         }
 
         size_t nLap = hasTwoLaps
@@ -194,14 +277,17 @@ struct SplineTrackEntry {
                 ? static_cast<size_t>(lapSplitIdx) : (nAll / 2))
             : nAll;
         float t1 = 0.0f;
-        for (size_t i = 0; i + 1 < nLap; ++i) {
+        size_t t1End = hasTwoLaps ? std::min(nLap, nAll - 1) : (nAll - 1);
+        for (size_t i = 0; i < t1End; ++i) {
             t1 += (2.0f * ds[i]) / std::max(v[i] + v[i + 1], 0.5f);
         }
         float t2 = 0.0f;
-        if (hasTwoLaps) {
+        if (hasTwoLaps && nLap + 1 < nAll) {
             for (size_t i = nLap; i + 1 < nAll; ++i) {
                 t2 += (2.0f * ds[i]) / std::max(v[i] + v[i + 1], 0.5f);
             }
+            // Замыкающий сегмент 2-го круга (как в t_flying движка)
+            t2 += ds[nAll - 2] / std::max(v[nAll - 1], 0.5f);
         }
 
         int effLaps = (overrideLaps > 0) ? overrideLaps : std::max(1, laps);
@@ -230,15 +316,16 @@ struct SplineTrackEntry {
             res.kTrack = (effMode == 12 && effLaps > 0) ? (baseK / static_cast<float>(effLaps)) : baseK;
         }
 
-        // Формула (13): Ratio из (V_min, V_current, V_max) от nfs.exe+289860 (0x0072F200)
-        int vIdx = (carMode == 1) ? 8 : ((carMode == 2) ? 9 : ((carMode == 3) ? 10 : 7));
-        float V = vals[vIdx];
+        // Формула (13): Ratio из (V_min, V_current, V_max) от nfs.exe+289860
+        // V_current: Grip=+0x150 (vals[8]), Drift=+0x154 (vals[9]), Drag=+0x158 (vals[10]), Speed=+0x160 (overrideVCur)
+        int vIdx = (carMode == 1) ? 9 : ((carMode == 2) ? 10 : ((carMode == 3) ? 11 : 8));
+        float V = (overrideVCur >= 0.0f) ? overrideVCur : vals[vIdx];
         if (hasBounds) {
-            float vCur = std::max(0.0f, std::min(1.0f, V));
+            float vCurClamped = std::max(0.0f, std::min(1.0f, V));
             if (std::fabs(vMax - vMin) < 1e-6f) {
                 res.ratio = 1.0f;
             } else {
-                float vClamped = std::max(vMin, std::min(vMax, vCur));
+                float vClamped = std::max(vMin, std::min(vMax, vCurClamped));
                 res.ratio = (vClamped - vMin) / (vMax - vMin);
             }
         } else {
@@ -246,7 +333,6 @@ struct SplineTrackEntry {
             res.ratio = std::max(0.0f, std::min(1.0f, normV));
         }
         // Формула (14): k_car = -80 - 20 * Ratio + Offset + Shift
-        // Offset = -5 для Time Attack (TimeAttack_GlobalShift), Shift = -15 для dlcbp_ccx (0xB549BBCC)
         float offset   = (effMode == 12) ? -5.0f : 0.0f;
         float ccxShift = isCcxOverride ? -15.0f : 0.0f;
         res.kCar = -80.0f - 20.0f * res.ratio + offset + ccxShift;
@@ -267,7 +353,7 @@ struct SplineDatabase {
         out.fileName = fileName;
         out.trackName = fileName;
 
-        std::vector<float> rx, ry, rz;
+        std::vector<float> rx, ry, rz, cb;
         std::string line;
         bool inCsv = false;
         while (std::getline(f, line)) {
@@ -309,6 +395,7 @@ struct SplineDatabase {
                     rx.push_back(cols[9]);
                     ry.push_back(cols[2]);
                     rz.push_back(cols[10]);
+                    cb.push_back(ci >= 12 ? cols[11] : 0.0f);
                 }
             }
         }
@@ -332,8 +419,8 @@ struct SplineDatabase {
         out.ds.resize(n - 1);
         float sumD = 0.0f;
         for (size_t i = 0; i + 1 < n; ++i) {
-            float dx = rx[i + 1] - rx[i], dy = ry[i + 1] - ry[i], dz = rz[i + 1] - rz[i];
-            float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            float dx = rx[i + 1] - rx[i], dz = rz[i + 1] - rz[i];
+            float d = std::hypot(dx, dz); // 2D длина сегмента как в nfs.exe 0x00427F90
             out.ds[i] = std::max(d, 1e-4f);
             sumD += out.ds[i];
         }
@@ -350,6 +437,10 @@ struct SplineDatabase {
                 out.kappa[i] = (std::fabs(ax * bz - az * bx) * 2.0f) / den;
             }
         }
+        out.rx = std::move(rx);
+        out.ry = std::move(ry);
+        out.rz = std::move(rz);
+        out.camber = std::move(cb);
         return true;
     }
 

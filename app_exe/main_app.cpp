@@ -1256,14 +1256,15 @@ static void PaintTabFormulas(HDC hdc, int x0, int y0, int W, int H) {
     bool hasRB = has && (g_app.shmCopy.hasRatingBounds != 0);
     float rVMin = g_app.shmCopy.ratingVMin;
     float rVMax = g_app.shmCopy.ratingVMax;
+    float rVCur = (has && g_app.shmCopy.ratingVCur > 0.0f) ? g_app.shmCopy.ratingVCur : -1.0f;
     std::string bhStr(g_app.shmCopy.baseHash);
     bool isCcx = (bhStr == "B549BBCC" || bhStr == "b549bbcc");
 
     SplineSimResult simCur, simPrev;
     if (has && nTr > 0) {
         const auto& tr = tracks[g_app.selectedSplineIdx];
-        simCur = tr.simulate(c, rawMode, trIsGrip ? effLaps : 0, effMode, hasRB, rVMin, rVMax, isCcx);
-        if (isPrev) simPrev = tr.simulate(p, rawMode, trIsGrip ? effLaps : 0, effMode, hasRB, rVMin, rVMax, isCcx);
+        simCur = tr.simulate(c, rawMode, trIsGrip ? effLaps : 0, effMode, hasRB, rVMin, rVMax, isCcx, rVCur);
+        if (isPrev) simPrev = tr.simulate(p, rawMode, trIsGrip ? effLaps : 0, effMode, hasRB, rVMin, rVMax, isCcx, -1.0f);
     }
 
     char trTitle[256];

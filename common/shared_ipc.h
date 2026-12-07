@@ -203,6 +203,7 @@ struct ShmSharedState {
     uint32_t hasRatingBounds; // 1 = движковые V_min / V_max из 0x0072F200
     float    ratingVMin;
     float    ratingVMax;
+    float    ratingVCur;      // точный V_current (0xC0 + esi*4: Grip=+0x150, Drift=+0x154, Drag=+0x158, Speed=+0x160)
 
     // --- Catalog state (seqlock, updated only when car or w1 changes) ---
     volatile uint32_t catalogSeq;
